@@ -40,7 +40,7 @@
         createdAt:r.createdAt, extra:{modifyAt:r.extra?.modifyAt}, deleted:r.deleted, canView:r.canView,
         title:r.title, richContent:!!r.richContent, files:r.files?.length || 0,
         content:r.canView && !r.deleted ? {title:r.content.title, images:r.content.images,
-          contents:r.content.contents.map(c => ({contentType:c.contentType, detail:c.detail}))} : null
+          contents:(r.content.contents ?? []).map(c => ({contentType:c.contentType, detail:c.detail}))} : null
       }));
       const result = await fetch(location.pathname, {method:"POST", headers:{"Content-Type":"application/json"},
         body:JSON.stringify({page:{{PAGE}},rows:selected})});

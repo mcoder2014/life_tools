@@ -6,11 +6,12 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 from datetime import datetime
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from archive import AUTHOR_ID, ZONE, page_url, scan_start
+from archive import AUTHOR_ID, PAGE_SIZE, ZONE, page_url, scan_start
 
 
 AVATAR_LIMIT = 2 << 20
@@ -27,6 +28,8 @@ def ensure_import_schema(conn):
         if "profile_name" not in columns:
             conn.execute("ALTER TABLE sync_state ADD COLUMN profile_name TEXT")
             conn.execute("ALTER TABLE sync_state ADD COLUMN profile_avatar BLOB")
+        if "home_profiles" not in columns:
+            conn.execute("ALTER TABLE sync_state ADD COLUMN home_profiles TEXT NOT NULL DEFAULT '{}'")
         conn.execute("""CREATE TABLE IF NOT EXISTS home_server_imports (
             target TEXT NOT NULL, post_id INTEGER NOT NULL, source_version TEXT NOT NULL,
             source_digest TEXT NOT NULL, profile_digest TEXT NOT NULL, remote_id TEXT NOT NULL,
@@ -35,11 +38,14 @@ def ensure_import_schema(conn):
 
 def read_source_profile():
     # 这一页只取指定作者的公开资料。认证、正文和其他用户的交互数据不参与头像采集。
-    url = page_url(1, 1)
+    url = page_url(1, PAGE_SIZE)
     with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=30) as response:
         rows = json.load(response)
-    author = next((r for r in rows if str(r["brokerUserId"]) == AUTHOR_ID and r["type"] == 1), None)
-    if author is None or not author.get("userName") or not author.get("userAvatarUrl"):
+    if not isinstance(rows, list):
+        raise ValueError("且慢作者资料没有返回帖子列表")
+    author = next((r for r in rows if str(r.get("brokerUserId")) == AUTHOR_ID and r.get("type") == 1
+                   and not r.get("deleted") and r.get("userName") and r.get("userAvatarUrl")), None)
+    if author is None:
         raise ValueError("且慢作者资料缺少该账号的名称或头像")
     url = urlsplit(author["userAvatarUrl"])
     if url.scheme != "https" or url.netloc != "asset2.qieman.com" or url.fragment:
@@ -141,7 +147,7 @@ def archived_posts(conn, target, post_id, start):
     cursor = None
     while True:
         query = """SELECT p.id,p.published_at,p.modified_at,p.title,p.body,p.images,p.source_url,
-                          s.source_digest,s.profile_digest
+                          s.source_digest
                    FROM posts p LEFT JOIN home_server_imports s ON s.target=? AND s.post_id=p.id
                    WHERE p.author_id=?"""
         values = [target, AUTHOR_ID]
@@ -165,19 +171,19 @@ def send_archive(conn, target, profile, visibility, post_id, send):
     """只有服务端确认该原帖后才提交进度。新目标从头读取，旧目标只发送新增、修订或资料变更。"""
     conn.row_factory = sqlite3.Row
     profile_hash = hashlib.sha256(profile[0].encode() + b"\0" + profile[2]).hexdigest()
+    state = conn.execute("SELECT home_profiles FROM sync_state WHERE id=1").fetchone()
+    profile_pending = not state or json.loads(state[0]).get(target) != profile_hash
     counts = {"created": 0, "updated": 0, "unchanged": 0, "skipped": 0}
     start = scan_start(datetime.now(ZONE), None)
     found = False
     for post in archived_posts(conn, target, post_id, start):
-        # 头像在首次导入、资料变化时随第一篇发送；其余文章沿用站内头像。
-        upload_avatar = not found and profile_hash != post["profile_digest"]
         found = True
         source = [post[k] for k in ("title", "body", "images", "published_at", "modified_at", "source_url")]
         digest = hashlib.sha256(json.dumps(source, ensure_ascii=False).encode()).hexdigest()
-        if post_id is None and post["source_digest"] == digest and not upload_avatar:
+        if post_id is None and post["source_digest"] == digest and not profile_pending:
             counts["skipped"] += 1
             continue
-        raw, mime = post_request(conn, post, profile, upload_avatar, visibility)
+        raw, mime = post_request(conn, post, profile, profile_pending, visibility)
         path = f"/api/blogs/imports/qieman/{AUTHOR_ID}/posts/{post['id']}"
         result = send(path, raw, mime)
         if (not isinstance(result, dict) or result.get("status") not in ("created", "updated", "unchanged")
@@ -192,9 +198,18 @@ def send_archive(conn, target, profile, visibility, post_id, send):
                             profile_digest=excluded.profile_digest, remote_id=excluded.remote_id
                             WHERE excluded.source_version>=home_server_imports.source_version""",
                          (target, post["id"], post["modified_at"], digest, profile_hash, result["id"]))
+            # A stale article skips author updates on the server. Try the next eligible
+            # article. A positive receipt and its target-level checkpoint commit together.
+            if profile_pending and not result.get("source_newer"):
+                confirmed = json.loads(conn.execute("SELECT home_profiles FROM sync_state WHERE id=1").fetchone()[0])
+                confirmed[target] = profile_hash
+                conn.execute("UPDATE sync_state SET home_profiles=? WHERE id=1", (json.dumps(confirmed),))
+                profile_pending = False
         counts[result["status"]] += 1
     if post_id is not None and not found:
         raise ValueError(f"本机档案中没有该作者的原帖 {post_id}")
+    if found and profile_pending:
+        print("远端原帖版本较新，作者资料尚未同步。请更新本机原帖后再次导入。", file=sys.stderr)
     return counts
 
 

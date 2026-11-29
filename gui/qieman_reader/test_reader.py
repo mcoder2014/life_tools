@@ -1,9 +1,14 @@
+import http.client
+import io
 import sqlite3
+import subprocess
 import unittest
 from datetime import datetime
+from unittest.mock import patch
 
-from archive import SCHEMA, ZONE, normalize, plan_updates, read_visible_page, save_posts, scan_start
+from archive import SCHEMA, ZONE, download_media, normalize, plan_updates, read_visible_page, save_posts, scan_start
 from reader import read_posts
+from browser_update import read_in_chrome
 
 
 def raw_post(number, day):
@@ -56,6 +61,31 @@ class ReaderTests(unittest.TestCase):
         save_posts(self.db, visible, raw["createdAt"])
         private["modified"] = "2026-11-29T13:00:00"
         self.assertEqual(plan_updates(self.db, "2026-11-25", "2026-11-30", pages.__getitem__)[0], {})
+
+    def test_picture_only_posts_and_one_interrupted_download(self):
+        raw = raw_post(18, "2026-11-28")
+        raw["content"] = {"images": ["https://cdn-community.qieman.com/a.png", "https://cdn-community.qieman.com/b.png"]}
+        post = normalize(raw)
+        self.assertEqual(post["body"], "")
+        raw["content"]["contents"] = None
+        self.assertEqual(normalize(raw), post)
+        save_posts(self.db, [post], post["published_at"])
+        image = b"\x89PNG\r\n\x1a\ndata"
+        with patch("archive.urlopen", side_effect=[http.client.IncompleteRead(b""), io.BytesIO(image)]):
+            self.assertEqual(download_media(self.db), (1, 1))
+        rows = self.db.execute("SELECT data FROM media ORDER BY url").fetchall()
+        self.assertEqual([r[0] for r in rows], [None, image])
+
+    def test_manual_import_remains_open_when_chrome_cannot_launch(self):
+        with patch("browser_update.HTTPServer") as server, patch("browser_update.sys.platform", "darwin"), \
+             patch("browser_update.subprocess.run", side_effect=subprocess.CalledProcessError(1, "open")):
+            local = server.return_value.__enter__.return_value
+            local.server_port = 8200
+            local.handle_request.side_effect = lambda: local.pending.clear()
+            with patch("sys.stderr", new_callable=io.StringIO) as message, patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(read_in_chrome({1: {18: "2026-11-28"}}, True), [])
+            self.assertIn("手动打开", message.getvalue())
+            local.handle_request.assert_called_once()
 
     def test_keyset_cursor_and_literal_search(self):
         rows = [normalize(raw_post(n, "2026-11-28")) for n in range(1, 15)]

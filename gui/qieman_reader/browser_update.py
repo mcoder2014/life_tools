@@ -71,10 +71,13 @@ def read_in_chrome(wanted, open_chrome):
         address = server.origin + server.local_path
         print(f"请在已登录且慢的 Chrome 打开本机导入页：\n{address}", flush=True)
         if open_chrome:
-            if sys.platform == "darwin":
-                subprocess.run(["open", "-a", "Google Chrome", address], check=True)
-            else:
-                webbrowser.get("google-chrome").open(address)
+            try:
+                if sys.platform == "darwin":
+                    subprocess.run(["open", "-a", "Google Chrome", address], check=True)
+                elif not webbrowser.get("google-chrome").open(address):
+                    print("Chrome 未自动打开，请手动打开上面的导入页。", file=sys.stderr)
+            except (OSError, subprocess.SubprocessError, webbrowser.Error) as error:
+                print(f"Chrome 未自动打开，请手动打开上面的导入页。{error}", file=sys.stderr)
         while server.pending:
             server.handle_request()
         return server.posts

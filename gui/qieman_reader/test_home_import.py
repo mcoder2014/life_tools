@@ -1,3 +1,4 @@
+import io
 import json
 import sqlite3
 import tempfile
@@ -6,10 +7,10 @@ from datetime import datetime, timedelta
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from archive import SCHEMA, ZONE, normalize, save_posts
-from home_import import author_profile, ensure_import_schema, send_archive
+from home_import import author_profile, ensure_import_schema, read_source_profile, send_archive
 from test_reader import raw_post
 
 
@@ -72,6 +73,48 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(send_archive(self.conn, "target-a", updated_profile, "owner", None, upload)["skipped"], 2)
         self.assertEqual(calls[-1][2]["avatar.jpg"], updated_profile[2])
         self.assertEqual(send_archive(self.conn, "target-b", updated_profile, "owner", None, upload)["created"], 3)
+
+    def test_mixed_source_page_selects_the_original_authors_profile(self):
+        base = {"type": 1, "brokerUserId": "793413", "userName": "原作者",
+                "userAvatarUrl": "https://asset2.qieman.com/avatar.jpg"}
+        rows = [dict(base, brokerUserId="100", userName="其他人"), dict(base, deleted=True),
+                dict(base, type=2), base]
+        cdn = Mock()
+        response = cdn.getresponse.return_value
+        response.status = 200
+        response.read.return_value = self.profile[2]
+        with patch("home_import.urlopen", return_value=io.BytesIO(json.dumps(rows).encode())) as feed, \
+             patch("home_import.http.client.HTTPSConnection", return_value=cdn):
+            self.assertEqual(read_source_profile(), ("原作者", self.profile[2]))
+        self.assertIn("pageSize=100", feed.call_args.args[0].full_url)
+        cdn.close.assert_called_once()
+
+    def test_profile_checkpoint_follows_target_and_confirmed_article_version(self):
+        calls = []
+        stale_ids = set()
+        def send(path, body, mime):
+            number = path.rsplit("/", 1)[1]
+            payload, _ = decode_request(body, mime)
+            calls.append((number, "avatar_file" in payload["author"]))
+            return {"id": number, "status": "unchanged", "source_newer": number in stale_ids}
+
+        send_archive(self.conn, "a", self.profile, "owner", None, send)
+        newer = normalize(raw_post(16, datetime.now(ZONE).date().isoformat()))
+        save_posts(self.conn, [newer], newer["published_at"])
+        calls.clear()
+        send_archive(self.conn, "a", self.profile, "owner", None, send)
+        self.assertEqual(calls, [("16", False)])
+        changed = ("新昵称", self.profile[1], self.profile[2])
+        stale_ids.add("16")
+        calls.clear()
+        send_archive(self.conn, "a", changed, "owner", None, send)
+        self.assertEqual(calls, [("16", True), ("15", True)])
+        calls.clear()
+        send_archive(self.conn, "a", changed, "owner", None, send)
+        self.assertEqual(calls, [])
+        stale_ids.clear()
+        send_archive(self.conn, "a", self.profile, "owner", None, send)
+        self.assertEqual(calls, [("16", True)])
 
     def test_only_confirmed_remote_results_advance_and_single_post_can_replay(self):
         attempts = []

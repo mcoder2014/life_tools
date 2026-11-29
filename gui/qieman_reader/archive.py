@@ -2,6 +2,7 @@
 
 import calendar
 import hashlib
+import http.client
 import json
 import sqlite3
 import sys
@@ -100,7 +101,7 @@ def normalize(raw):
     content = raw["content"]
     text = []
     pictures = list(content.get("images") or [])
-    for block in content["contents"]:
+    for block in content.get("contents") or []:
         kind, value = block["contentType"], block["detail"]
         if kind == 1:
             text.append(value)
@@ -215,7 +216,7 @@ def download_media(conn):
                 raise ValueError("文件格式无法识别")
             with conn:
                 conn.execute("UPDATE media SET mime=?, data=? WHERE key=? AND data IS NULL", (mime, blob, key))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, http.client.HTTPException) as error:
             failed += 1
             print(f"配图 {url} 下载失败，{error}", file=sys.stderr, flush=True)
         if index % 25 == 0 or index == len(pending):
