@@ -1,4 +1,3 @@
-import io
 import json
 import sqlite3
 import tempfile
@@ -10,8 +9,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from archive import SCHEMA, ZONE, normalize, save_posts
-from home_import import author_profile, ensure_import_schema, read_source_profile, send_archive
-from test_reader import raw_post
+from home_import import author_profile, ensure_import_schema, send_archive
+from test_sync import raw_post
 
 
 def decode_request(body, mime):
@@ -74,19 +73,15 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(calls[-1][2]["avatar.jpg"], updated_profile[2])
         self.assertEqual(send_archive(self.conn, "target-b", updated_profile, "owner", None, upload)["created"], 3)
 
-    def test_mixed_source_page_selects_the_original_authors_profile(self):
-        base = {"type": 1, "brokerUserId": "793413", "userName": "原作者",
-                "userAvatarUrl": "https://asset2.qieman.com/avatar.jpg"}
-        rows = [dict(base, brokerUserId="100", userName="其他人"), dict(base, deleted=True),
-                dict(base, type=2), base]
+    def test_online_profile_uses_author_selected_in_chrome(self):
         cdn = Mock()
         response = cdn.getresponse.return_value
         response.status = 200
         response.read.return_value = self.profile[2]
-        with patch("home_import.urlopen", return_value=io.BytesIO(json.dumps(rows).encode())) as feed, \
-             patch("home_import.http.client.HTTPSConnection", return_value=cdn):
-            self.assertEqual(read_source_profile(), ("原作者", self.profile[2]))
-        self.assertIn("pageSize=100", feed.call_args.args[0].full_url)
+        with patch("home_import.http.client.HTTPSConnection", return_value=cdn) as connect:
+            self.assertEqual(author_profile(self.conn, ("原作者", "https://asset2.qieman.com/avatar.jpg"), None),
+                             ("原作者", "image/jpeg", self.profile[2]))
+        connect.assert_called_once_with("asset2.qieman.com", timeout=30)
         cdn.close.assert_called_once()
 
     def test_profile_checkpoint_follows_target_and_confirmed_article_version(self):
@@ -148,14 +143,14 @@ class ImportTests(unittest.TestCase):
     def test_archive_upgrade_and_first_offline_avatar(self):
         ensure_import_schema(self.conn)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM posts").fetchone()[0], len(self.posts))
-        with patch("home_import.read_source_profile", side_effect=AssertionError("离线导入访问了且慢")):
+        with patch("home_import.read_avatar", side_effect=AssertionError("离线导入访问了且慢")):
             with self.assertRaisesRegex(ValueError, "离线档案尚未保存"):
-                author_profile(self.conn, True, None)
+                author_profile(self.conn, None, None)
             with tempfile.TemporaryDirectory() as directory:
                 avatar = Path(directory) / "avatar.jpg"
                 avatar.write_bytes(self.profile[2])
-                self.assertEqual(author_profile(self.conn, True, avatar), self.profile)
-            self.assertEqual(author_profile(self.conn, True, None), self.profile)
+                self.assertEqual(author_profile(self.conn, None, avatar), self.profile)
+            self.assertEqual(author_profile(self.conn, None, None), self.profile)
 
     def test_old_archive_rows_are_filtered_for_normal_first_backfill(self):
         old = normalize(raw_post(1, "2000-01-01"))

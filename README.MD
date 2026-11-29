@@ -65,7 +65,7 @@
 | Plugin | Ulanzi D200X Command Executor | `plugins/unlanzi_d200x/command_executor/` | `.ulanziPlugin` | 每个按键独立配置并执行 macOS Shell 命令 | [插件文档](plugins/unlanzi_d200x/docs/README.md) |
 | Plugin | Emby 字幕插件 | `emby_plugins/video_subtitle/` | `LifeTools.Emby.VideoSubtitle.Emby.dll` | 在 Emby 后台调用 `video_subtitle` 生成字幕 | [docs/plugins/emby_video_subtitle.md](docs/plugins/emby_video_subtitle.md) |
 | GUI | InterviewTimer | `gui/interview_timer/` | `InterviewTimer.app` | macOS 面试悬浮计时器 | [docs/gui/interview_timer.md](docs/gui/interview_timer.md) |
-| GUI | 且慢原帖时间线 | `gui/qieman_reader/` | `python3 gui/qieman_reader/reader.py serve` | 本机阅读 ETF拯救世界的图文主帖，可手动更新并导入 Home Server 文章收藏 | [阅读、更新与站内导入](docs/gui/qieman_reader.md) |
+| CLI / Skill | 且慢主帖同步 | `skills/qieman-sync/` | `python3 skills/qieman-sync/scripts/sync.py` | 用 Chrome 收集 ETF拯救世界的主帖及配图，增量上传到 Home Server 文章收藏 | [登录、采集与回填](skills/qieman-sync/SKILL.md) |
 
 ## 项目结构
 
@@ -74,7 +74,8 @@
 | `cli/` | 命令行工具源码。Go CLI 和 Python CLI 都放在这里。 |
 | `plugins/` | 独立插件源码。Alfred Workflow 放在这里。 |
 | `emby_plugins/` | 插件类应用源码。当前只有 Emby 字幕插件。 |
-| `gui/` | 图形界面应用，包括 InterviewTimer 和且慢原帖时间线。 |
+| `gui/` | GUI 应用源码。当前只有 InterviewTimer macOS App。 |
+| `skills/` | 可单独使用的技能和配套脚本，包括且慢主帖同步。 |
 | `docs/cli/` | CLI 工具的设计、结构、流程和使用文档。 |
 | `docs/plugins/` | 插件类应用的设计、结构、流程和部署文档。 |
 | `docs/gui/` | GUI 应用的设计、结构、流程和安装文档。 |

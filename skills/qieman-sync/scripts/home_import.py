@@ -9,9 +9,8 @@ import sqlite3
 import sys
 from datetime import datetime
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
 
-from archive import AUTHOR_ID, PAGE_SIZE, ZONE, page_url, scan_start
+from archive import AUTHOR_ID, ZONE, scan_start, update
 
 
 AVATAR_LIMIT = 2 << 20
@@ -30,24 +29,16 @@ def ensure_import_schema(conn):
             conn.execute("ALTER TABLE sync_state ADD COLUMN profile_avatar BLOB")
         if "home_profiles" not in columns:
             conn.execute("ALTER TABLE sync_state ADD COLUMN home_profiles TEXT NOT NULL DEFAULT '{}'")
+        if "feed_latest_at" not in columns:
+            conn.execute("ALTER TABLE sync_state ADD COLUMN feed_latest_at TEXT NOT NULL DEFAULT ''")
         conn.execute("""CREATE TABLE IF NOT EXISTS home_server_imports (
             target TEXT NOT NULL, post_id INTEGER NOT NULL, source_version TEXT NOT NULL,
             source_digest TEXT NOT NULL, profile_digest TEXT NOT NULL, remote_id TEXT NOT NULL,
             PRIMARY KEY(target, post_id)) WITHOUT ROWID""")
 
 
-def read_source_profile():
-    # 这一页只取指定作者的公开资料。认证、正文和其他用户的交互数据不参与头像采集。
-    url = page_url(1, PAGE_SIZE)
-    with urlopen(Request(url, headers={"Accept": "application/json"}), timeout=30) as response:
-        rows = json.load(response)
-    if not isinstance(rows, list):
-        raise ValueError("且慢作者资料没有返回帖子列表")
-    author = next((r for r in rows if str(r.get("brokerUserId")) == AUTHOR_ID and r.get("type") == 1
-                   and not r.get("deleted") and r.get("userName") and r.get("userAvatarUrl")), None)
-    if author is None:
-        raise ValueError("且慢作者资料缺少该账号的名称或头像")
-    url = urlsplit(author["userAvatarUrl"])
+def read_avatar(address):
+    url = urlsplit(address)
     if url.scheme != "https" or url.netloc != "asset2.qieman.com" or url.fragment:
         raise ValueError("且慢作者头像来源发生变化")
     # 仅向已核对的头像源读取图片；不跟随跳转，也不携带 Home Server 凭证。
@@ -58,14 +49,14 @@ def read_source_profile():
         response = cdn.getresponse()
         if response.status != 200:
             raise ValueError(f"且慢头像读取失败，HTTP {response.status}")
-        return author["userName"], response.read(AVATAR_LIMIT + 1)
+        return response.read(AVATAR_LIMIT + 1)
     except http.client.HTTPException as error:
         raise ValueError("且慢头像传输失败") from error
     finally:
         cdn.close()
 
 
-def author_profile(conn, archive_only, avatar_file):
+def author_profile(conn, source_author, avatar_file):
     cached = conn.execute("SELECT profile_name, profile_avatar FROM sync_state WHERE id=1").fetchone()
     if avatar_file is not None:
         row = conn.execute("""SELECT author_name FROM posts WHERE author_id=?
@@ -75,8 +66,9 @@ def author_profile(conn, archive_only, avatar_file):
         name = row[0]
         with avatar_file.open("rb") as image:
             avatar = image.read(AVATAR_LIMIT + 1)
-    elif not archive_only:
-        name, avatar = read_source_profile()
+    elif source_author is not None:
+        name, address = source_author
+        avatar = read_avatar(address)
     elif cached and cached[0] and cached[1]:
         name, avatar = cached
     else:
@@ -90,7 +82,7 @@ def author_profile(conn, archive_only, avatar_file):
     else:
         raise ValueError("作者头像须为 JPEG 或 PNG 原图")
     if cached is None:
-        raise ValueError("本机档案缺少采集记录，请先运行 update")
+        raise ValueError("本机档案缺少采集记录，请先在线运行同步命令")
     if name != cached[0] or avatar != cached[1]:
         with conn:
             conn.execute("UPDATE sync_state SET profile_name=?, profile_avatar=? WHERE id=1", (name, avatar))
@@ -115,7 +107,7 @@ def post_request(conn, post, profile, include_avatar, visibility):
         for n, url in enumerate(urls, 1):
             mime, data = media.get(url, (None, None))
             if mime not in EXTENSIONS or not data:
-                raise ValueError(f"原帖 {post['id']} 第 {n} 张配图尚未完整保存，请先运行 update")
+                raise ValueError(f"原帖 {post['id']} 第 {n} 张配图尚未完整保存，请先在线运行同步命令")
             if len(data) > IMAGE_LIMIT:
                 raise ValueError(f"原帖 {post['id']} 第 {n} 张配图超过 8 MiB")
             image_bytes += len(data)
@@ -213,7 +205,7 @@ def send_archive(conn, target, profile, visibility, post_id, send):
     return counts
 
 
-def import_to_home(conn, args):
+def import_to_home(conn, args, read_page):
     try:
         import home_server_api as api
     except ModuleNotFoundError as error:
@@ -226,7 +218,8 @@ def import_to_home(conn, args):
         client = api.HomeServerAPI(transport, credentials)
         target = hashlib.sha256((transport.origin + "\n" + credentials.access_key).encode()).hexdigest()
         ensure_import_schema(conn)
-        profile = author_profile(conn, args.archive_only, args.avatar_file)
+        source_author = None if args.archive_only else update(conn, args.full, read_page, args.post_id)
+        profile = author_profile(conn, source_author, args.avatar_file)
 
         def send(path, raw, mime):
             try:
