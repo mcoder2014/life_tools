@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ETF拯救世界 · 学习档案</title>
+  <link rel="stylesheet" href="/reader.css">
+  <script defer src="/reader.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <header class="mast">
+      <a class="brand" href="/"><span class="book" aria-hidden="true"></span>投资研读</a>
+      <a class="origin" href="https://qieman.com/content/user-space?contentTab=1&amp;spaceUserId=793413&amp;tabKey=content" target="_blank" rel="noopener noreferrer">且慢作者主页 <span aria-hidden="true">↗</span></a>
+    </header>
+    <main>
+      <section class="intro" aria-labelledby="author">
+        <div>
+          <p class="eyebrow">作者档案</p>
+          <h1 id="author"><span>ETF</span>拯救世界</h1>
+          <p class="coverage" id="coverage"></p>
+        </div>
+        <dl class="stats">
+          <div><dt>收录原帖</dt><dd id="total">—</dd></div>
+          <div><dt>本地配图</dt><dd id="pictures">—</dd></div>
+        </dl>
+      </section>
+      <div class="layout">
+        <aside class="sidebar" aria-label="月份归档">
+          <h2>月份归档</h2>
+          <nav id="months" aria-label="按月份阅读"></nav>
+          <p class="last-check" id="last-check"></p>
+        </aside>
+        <section class="reading" aria-label="帖子时间线">
+          <form role="search" id="search-form">
+            <span class="magnifier" aria-hidden="true"></span>
+            <label class="sr-only" for="search">搜索标题或正文</label>
+            <input id="search" type="search" autocomplete="off" placeholder="搜索标题或正文">
+            <button class="submit" type="submit">搜索</button>
+          </form>
+          <label class="mobile-month">月份归档 <select id="month-select" aria-label="选择归档月份"></select></label>
+          <div class="feed-header"><h2>原帖时间线</h2><span id="result-count" aria-live="polite"></span></div>
+          <p id="notice" role="status">正在打开本地档案…</p>
+          <div id="timeline"></div>
+          <button id="more" type="button" hidden>阅读更早的帖子 <span aria-hidden="true">↓</span></button>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>

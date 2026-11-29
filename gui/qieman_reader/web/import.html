@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>手动更新 · ETF拯救世界</title>
+  <style>
+    :root {color-scheme:light} * {box-sizing:border-box}
+    body {margin:0;background:#f9f8f3;color:#26342d;font:16px/1.7 "Inter","PingFang SC",system-ui,sans-serif}
+    main {max-width:660px;margin:8vh auto;padding:0 24px} h1 {font:600 35px/1.3 "Songti SC",serif}
+    p {margin:12px 0} .meta {color:#526455;font-size:14px} a {color:#315d4a}
+    label,button {display:block} textarea {width:100%;min-height:110px;border:1px solid #a8b5a5;border-radius:5px;padding:12px;background:#fffefa;margin:7px 0 16px}
+    button {border:0;border-radius:5px;background:#315d4a;color:white;font:inherit;padding:6px 18px;cursor:pointer} button:disabled {opacity:.65}
+    kbd {font:inherit;font-size:.9em;border:1px solid #cbcfc3;border-radius:3px;padding:0 4px}
+    output {display:block;margin-top:18px;color:#315d4a;white-space:pre-wrap}
+  </style>
+</head>
+<body><main>
+  <h1>手动更新原帖</h1>
+  <p class="meta">ETF拯救世界 · 且慢第 {{PAGE}} 页 · 剩余 {{PAGES_LEFT}} 页</p>
+  <div id="steps">
+    <p>1. <a id="source" href="{{SOURCE}}" target="_blank" rel="noopener noreferrer">打开且慢第 {{PAGE}} 页 ↗</a>。在列表文字处单击，按 <kbd>⌘ A</kbd> 全选、<kbd>⌘ C</kbd> 复制。Windows 或 Linux 使用 Ctrl。</p>
+    <label for="page-data">2. 回到这里，粘贴列表。</label>
+    <textarea id="page-data" aria-label="且慢帖子列表" spellcheck="false" placeholder="粘贴从且慢复制的 JSON"></textarea>
+    <button id="import">导入本页</button>
+  </div>
+  <output id="message" role="status"></output>
+</main>
+<script>
+  const wanted = new Set({{WANTED}});
+  const field = document.getElementById("page-data");
+  const button = document.getElementById("import");
+  const message = document.getElementById("message");
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      const rows = JSON.parse(field.value);
+      if (!Array.isArray(rows)) throw new Error("请复制且慢页面中的完整 JSON 列表。");
+      const selected = rows.filter(r => wanted.has(r.id)).map(r => ({
+        id:r.id, brokerUserId:r.brokerUserId, userName:r.userName, type:r.type,
+        createdAt:r.createdAt, extra:{modifyAt:r.extra?.modifyAt}, deleted:r.deleted, canView:r.canView,
+        title:r.title, richContent:!!r.richContent, files:r.files?.length || 0,
+        content:r.canView && !r.deleted ? {title:r.content.title, images:r.content.images,
+          contents:r.content.contents.map(c => ({contentType:c.contentType, detail:c.detail}))} : null
+      }));
+      const result = await fetch(location.pathname, {method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({page:{{PAGE}},rows:selected})});
+      if (!result.ok) throw new Error(await result.text());
+      const data = await result.json();
+      if (data.remaining) { location.reload(); return; }
+      field.value = "";
+      document.getElementById("steps").hidden = true;
+      message.textContent = "已读取 " + data.count + " 篇原帖。入库和配图下载结果可在终端查看。";
+    } catch (error) {
+      message.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+</script></body></html>

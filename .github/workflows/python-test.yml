@@ -5,12 +5,14 @@ on:
     paths:
       - '.github/workflows/python-test.yml'
       - 'cli/video_subtitle/**'
+      - 'gui/qieman_reader/**'
   push:
     branches:
       - master
     paths:
       - '.github/workflows/python-test.yml'
       - 'cli/video_subtitle/**'
+      - 'gui/qieman_reader/**'
 
 permissions:
   contents: read
@@ -30,6 +32,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Check Qieman reader offline
+        shell: bash
+        run: |
+          if ! python3 -m unittest discover -s gui/qieman_reader -p 'test_*.py'; then
+            echo "::warning::Qieman reader offline tests failed"
+            echo "Qieman reader offline tests failed." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Run video_subtitle tests as reminder
         id: python_test
