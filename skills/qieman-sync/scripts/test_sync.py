@@ -4,7 +4,7 @@ import sqlite3
 import subprocess
 import unittest
 from datetime import datetime, timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from archive import SCHEMA, ZONE, collect_pages, download_media, normalize, save_posts, scan_start, update
 from chrome import read_page
@@ -102,12 +102,14 @@ class CollectionTests(unittest.TestCase):
         older = raw_post(7, (yesterday - timedelta(days=400)).isoformat())
         save_posts(self.db, [normalize(latest)], latest["createdAt"])
         ensure_import_schema(self.db)
-        pages = {1: [latest], 2: [old], 3: [older], 4: []}
+        read_page = Mock(side_effect={1: [latest], 2: [old], 3: [older], 4: []}.__getitem__)
         with patch("sys.stdout", new_callable=io.StringIO):
-            update(self.db, False, pages.__getitem__, None)
+            update(self.db, False, read_page, None)
+            self.assertEqual(read_page.call_args_list, [call(1), call(2), call(3), call(4)])
             self.assertEqual(self.db.execute("SELECT count(*) FROM posts").fetchone()[0], 3)
-            with patch.dict(pages, {3: None}):
-                update(self.db, False, pages.__getitem__, None)
+            read_page.reset_mock()
+            update(self.db, False, read_page, None)
+            self.assertEqual(read_page.call_args_list, [call(1), call(2)])
         self.assertEqual(self.db.execute("SELECT feed_latest_at FROM sync_state").fetchone()[0], latest["createdAt"])
 
     def test_one_online_post_skips_other_bodies_pictures_and_does_not_advance_window(self):
