@@ -25,6 +25,7 @@
 - `plugins/dia_tabs/`：Dia MV3 扩展、Python Native Messaging 桥接和 Alfred Workflow，独立构建/安装，说明见 `docs/plugins/dia_tabs.md`；修改时运行 Node/Python 测试、shell/plist 校验及 `plugins/dia_tabs/build.sh`，不进入 Go 构建，CI/3 个 tag 资产由 `.github/workflows/dia-tabs.yml` 管理。
 - `plugins/unlanzi_d200x/command_executor/`：Ulanzi D200X 命令执行器，源码、测试和构建入口均在该目录，文档索引见 `plugins/unlanzi_d200x/docs/README.md`。
 - `gui/interview_timer/`：macOS 面试悬浮计时 GUI 应用，说明见 `docs/gui/interview_timer.md`。
+- `skills/qieman-sync/` 提供 Chrome 采集且慢主帖并上传 Home Server 的脚本与 skill。入口见 `SKILL.md`，回归使用 `python3 -m unittest discover -s skills/qieman-sync/scripts`。
 - `docs/cli/`：CLI 工具文档。
 - `docs/plugins/`：插件程序文档。
 - `docs/gui/`：GUI 程序文档。
