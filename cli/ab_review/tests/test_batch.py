@@ -137,14 +137,17 @@ class BatchTests(unittest.TestCase):
     def test_watch_private_inbox(self, process):
         path = self.root / "001.json"
         evidence.save(path, self.data)
-        args = Namespace(snapshot=self.root)
+        args = Namespace(snapshot=self.root, state=self.state)
         finished = {}
         cli.scan(args, finished)
         cli.scan(args, finished)
         process.assert_called_once_with(path, args)
         path.chmod(0o644)
-        with self.assertRaisesRegex(cli.Fault, "unsafe_inbox"):
+        with patch("builtins.print") as warning:
             cli.scan(args, finished)
+            warning.assert_called_once()
+        process.assert_called_once_with(path, args)
+        self.assertNotIn(path, finished)
 
     @patch.object(cli, "run")
     def test_cached_watch_produces_private_review_without_evidence(self, run):

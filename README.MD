@@ -60,7 +60,7 @@
 | CLI | `cq_ddns_client` | `cli/cq_ddns_client/` | `cq_ddns_client` | 独立更新 Cloudflare IPv4/IPv6 DNS，兼容旧 home_client 配置 | [docs/cli/cq_ddns_client.md](docs/cli/cq_ddns_client.md) |
 | CLI | `video_subtitle` | `cli/video_subtitle/` | `video_subtitle` | 为单个视频生成简体中文字幕 | [docs/cli/video_subtitle.md](docs/cli/video_subtitle.md) |
 | Experimental CLI | `codex_inspector` | `cli/codex_inspector/` | `codex_inspector` | 本机只读查看 Codex 会话、token 用量、活跃度和记忆内容 | [docs/cli/codex_inspector.md](docs/cli/codex_inspector.md) |
-| Experimental CLI | `ab_review` | `cli/ab_review/` | `python3 -m cli.ab_review` | 用 DeepSeek 只读复核 AutoBangumi 的作品和季集，支持抽样回放 | [使用说明](docs/cli/ab_review.md) · [部署与恢复](docs/cli/ab_review_deploy.md) |
+| Experimental CLI | `ab_review` | `cli/ab_review/` | `python3 -m cli.ab_review` | 只读审计 AutoBangumi 历史冲突，支持 DeepSeek 季集复核、限额与单条恢复 | [使用说明](docs/cli/ab_review.md) · [部署与恢复](docs/cli/ab_review_deploy.md) |
 | Plugin | Alfred Remote Upload | `plugins/alfred_remote_upload/` | `Remote Upload.alfredworkflow` | 将剪贴板图片或 Finder 单文件上传到 SSH 主机，并复制远端路径 | [docs/plugins/alfred_remote_upload.md](docs/plugins/alfred_remote_upload.md) |
 | Plugin | Dia Tabs | `plugins/dia_tabs/` | MV3 扩展 + `Dia Tabs.alfredworkflow` | 保存原始网页标题，批量复制链接，通过 Alfred 搜索并精确激活已有标签 | [docs/plugins/dia_tabs.md](docs/plugins/dia_tabs.md) |
 | Plugin | Ulanzi D200X Command Executor | `plugins/unlanzi_d200x/command_executor/` | `.ulanziPlugin` | 每个按键独立配置并执行 macOS Shell 命令 | [插件文档](plugins/unlanzi_d200x/docs/README.md) |

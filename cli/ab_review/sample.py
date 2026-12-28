@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 
-def snapshot(database, count, seed, record=None):
+def snapshot(database, count, seed, record=None, *, audit=False):
     db = sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
@@ -39,7 +39,7 @@ def snapshot(database, count, seed, record=None):
                 continue
             # Keep the first row for an exact duplicate, including rows without an AB rule.
             pool.setdefault(
-                title,
+                row["id"] if audit else title,
                 {
                     "record": row["id"],
                     "title": title,
@@ -47,11 +47,17 @@ def snapshot(database, count, seed, record=None):
                     "historical_rule": row["bangumi_id"],
                 },
             )
-        if record is not None:
+        if audit:
+            count = len(pool)
+        elif record is not None:
             count = 1
-        if not 1 <= count <= min(1000, len(pool)):
+        if not 1 <= count <= min(100000 if audit else 1000, len(pool)):
             raise ValueError("sample size must be within the available distinct titles")
-        sample = random.Random(seed).sample(list(pool.values()), count)
+        sample = (
+            list(pool.values())
+            if audit
+            else random.Random(seed).sample(list(pool.values()), count)
+        )
         rules = []
         for item in db.execute("""
             SELECT id, official_title, title_raw, title_aliases, season, season_offset, episode_offset,
@@ -79,6 +85,7 @@ def snapshot(database, count, seed, record=None):
                 rules[-1]["season_offset"] = item["season_offset"]
         return {
             "version": 1,
+            "audit": audit,
             "seed": seed,
             "downloaded": downloaded,
             "unsupported": unsupported,
@@ -94,6 +101,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("database")
     group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--audit",
+        action="store_true",
+        help="Keep every eligible record, including duplicate titles",
+    )
     group.add_argument("--count", type=int, default=100)
     group.add_argument(
         "--record", type=int, help="Review a specific downloaded torrent ID"
@@ -103,7 +115,7 @@ if __name__ == "__main__":
     seed = args.seed if args.seed is not None else secrets.randbits(53)
     try:
         json.dump(
-            snapshot(args.database, args.count, seed, args.record),
+            snapshot(args.database, args.count, seed, args.record, audit=args.audit),
             sys.stdout,
             ensure_ascii=False,
         )

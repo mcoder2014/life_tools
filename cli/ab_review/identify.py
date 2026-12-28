@@ -16,28 +16,85 @@ def norm(value):
     )
 
 
+def normalized(title):
+    return unicodedata.normalize("NFKC", title)
+
+
+def season_numbers(title):
+    """Use ASCII boundaries so a Han character next to S02 does not hide it."""
+    seasons = set()
+    roman = [
+        "I",
+        "II",
+        "III",
+        "IV",
+        "V",
+        "VI",
+        "VII",
+        "VIII",
+        "IX",
+        "X",
+        "XI",
+        "XII",
+        "XIII",
+        "XIV",
+        "XV",
+        "XVI",
+        "XVII",
+        "XVIII",
+        "XIX",
+        "XX",
+    ]
+    for groups in re.findall(
+        r"(?i)(?<![a-z0-9])S(?:eason\s*)?(\d{1,2})(?!\d)|"
+        r"(?<![a-z0-9])season\s+([ivxl]+)(?![a-z])|"
+        r"(?<![a-z0-9])(\d{1,2})(?:nd|st|rd|th)\s+season(?![a-z])|"
+        r"第\s*([一二三四五六七八九十\dIVXL]+)\s*[季期]",
+        normalized(title),
+    ):
+        value = next(filter(bool, groups)).upper()
+        if value.isdecimal():
+            seasons.add(int(value))
+        elif value in roman:
+            seasons.add(roman.index(value) + 1)
+        elif value in "一二三四五六七八九十" and len(value) == 1:
+            seasons.add("一二三四五六七八九十".index(value) + 1)
+        else:
+            seasons.add(-1)
+    return seasons
+
+
 def numbers(title):
-    """Read a single numbered TV release. Never guess a batch, decimal, date or resolution."""
-    raw = unicodedata.normalize("NFKC", title)
+    """A local veto. Even unanimous votes cannot choose one episode out of a range."""
+    raw = normalized(title)
     if re.search(
-        r"(?i)\b(?:ova|oad|pv|sp|batch|ncop|nced|movie)\d*\b|合集|特[別别]篇|剧场版|劇場版|全集|"
-        r"(?:\[|第|E| - )\d+\s*[-~～–+&.]\s*E?\d+(?!\s*次元)",
+        r"(?i)(?<![a-z])(?:ova|oad|ona\s+special|specials?|pv|sp|batch|extras?|ncop|nced|op|ed|movie|recap)\d*(?![a-z])|"
+        r"合集|特[別别]篇|番外|[總总]集篇|剧场版|劇場版|全集|短篇|外传|外傳|"
+        r"(?<!\d)\d{1,4}(?:v\d+)?(?:集|话|話)?\s*(?:[-~–—+&、/]|至|到|and)\s*"
+        r"(?:S\d{1,2}\s*)?(?:EP?|第)?\s*\d{1,4}(?!\d)|"
+        r"(?:[\[【]|第|E[P]?| - )\s*\d+\.\d+|"
+        r"(?:S\d{1,2})?EP?\d+\s*EP?\d+",
         raw,
     ):
         return None, None
     seasons = season_numbers(raw)
+    # Count every explicit identifier before checking the single-episode syntax.
+    labels = re.findall(
+        r"(?i)(?<![a-z0-9])(?:S\d{1,2}\s*)?EP?\s*\d+|第\s*\d+\s*[集话話]", raw
+    )
+    if len(labels) > 1 or len(seasons) > 1 or any(s <= 0 for s in seasons):
+        return None, None
     matches = re.findall(
-        r"(?i)(?:[\[【]\s*|第\s*|\bS\d{1,2}E|\s+-\s+|\bEP?\s*)"
+        r"(?i)(?:[\[【]\s*|第\s*|(?<![a-z0-9])(?:S\d{1,2}\s*)?EP?\s*|\s+-\s+)"
         r"(\d{1,4})(?:v\d{1,2})?(?=\s*(?:[\]】集话話\[(【]|$|\.(?:mkv|mp4)$))",
         raw,
     )
-    if len(matches) != 1 or len(seasons) > 1 or not int(matches[0]):
+    if len(matches) != 1 or not int(matches[0]):
         return None, None
-    if (
-        1900 <= int(matches[0]) <= 2099 or int(matches[0]) in (480, 720, 1080, 2160)
-    ) and not re.search(r"(?i)(第|E)" + matches[0], raw):
+    value = int(matches[0])
+    if (1900 <= value <= 2099 or value in (480, 720, 1080, 2160)) and not labels:
         return None, None
-    return next(iter(seasons), None), int(matches[0])
+    return next(iter(seasons), None), value
 
 
 def catalog(rules):
@@ -183,72 +240,119 @@ def predict(title, works, level="balanced", io=sources):
             raise Fault("season_conflict")
     except Fault as err:
         result["error"] = str(err)
-    except (TypeError, AttributeError, ValueError, LookupError) as err:
+    except (
+        TypeError,
+        AttributeError,
+        ValueError,
+        LookupError,
+        OverflowError,
+        RecursionError,
+    ) as err:
         result["error"] = "invalid_" + type(err).__name__
     return result
 
 
-def check(prediction, rule_id, page, bindings, rules):
-    """Compare *after* prediction. A match never authorizes downloading or moving a file."""
-    if prediction.get("error"):
-        return prediction["error"]
+def issues(prediction, rule_id, page, bindings, rules, title=None, gold=None):
+    """Collect independent evidence even when the model abstains or AB lost a rule."""
+    target = gold if isinstance(gold, dict) else None
+    if target:
+        gold = target["raw"]
+    problems = []
     choice = prediction.get("selected")
-    if not choice:
-        return "no_selection"
-    if not page:
-        return "no_source"
-    seasons = season_numbers(page["title"])
-    if seasons and seasons != {choice["season"]}:
-        return "source_season_conflict"
-    approved = bindings.get(str(page["id"]))
-    if not approved:
-        return "needs_binding"
-    if norm(approved["source_title"]) != norm(page["title"]):
-        return "source_changed"
-    if not approved["rules"]:
-        return "no_eligible_rule"
-    if not set(approved["rules"]).intersection(choice["rules"]):
-        return "identity_conflict"
-    if rule_id is None:
-        return "unassigned"
-    if rule_id not in approved["rules"]:
-        return "source_conflict"
-    if rule_id not in choice["rules"]:
-        return "ab_conflict"
-    rule = rules.get(rule_id)
-    if (
-        not rule
-        or rule["title"] != choice["title"]
-        or rule["season"] != choice["season"]
-    ):
-        return "stale_binding"
-    if (
-        approved["season"] != choice["season"]
-        or approved["title"] != choice["title"]
-        or rule["offset"] != approved["offset"]
-        or rule.get("season_offset", 0)
-    ):
-        return "stale_binding"
-    if (
-        type(rule["offset"]) is not int
-        or not 1 <= choice["episode"] + rule["offset"] <= 9999
-    ):
-        return "offset_uncertain"
-    return "identity_match"
-
-
-def season_numbers(title):
-    raw = unicodedata.normalize("NFKC", title)
+    if prediction.get("error"):
+        problems.append(prediction["error"])
+    elif not choice:
+        problems.append("no_selection")
     seasons = set()
-    for x in re.findall(
-        r"(?i)(?:\bS(?:eason\s*)?(\d{1,2})(?=E|\b)|\b(\d{1,2})(?:nd|st|rd|th)\s+season\b|第\s*([一二三四五六七八九十\d]+)\s*季)",
-        raw,
-    ):
-        value = next(filter(bool, x))
-        if value.isdecimal():
-            seasons.add(int(value))
-        elif len(value) == 1:
-            seasons.add("一二三四五六七八九十".index(value) + 1)
+    if title is not None:
+        seasons = season_numbers(title)
+        _, raw = numbers(title)
+        if raw is None or (choice and raw != choice["episode"]):
+            problems.append("episode_uncertain")
+        if choice and seasons and seasons != {choice["season"]}:
+            problems.append("season_conflict")
+        if raw is not None and gold is not None and raw != gold:
+            problems.append("episode_conflict")
+    if choice and gold is not None and gold != choice["episode"]:
+        problems.append("episode_conflict")
+
+    rule = rules.get(rule_id)
+    approved = bindings.get(str(page["id"])) if page else None
+    if not page:
+        problems.append("no_source")
+    else:
+        page_seasons = season_numbers(page["title"])
+        if page_seasons and any(
+            page_seasons != {entry["season"]}
+            for entry in (choice, rule, approved)
+            if entry and "season" in entry
+        ):
+            problems.append("source_season_conflict")
+        if not approved:
+            problems.append("needs_binding")
+        elif norm(approved["source_title"]) != norm(page["title"]):
+            problems.append("source_changed")
+
+    if approved:
+        ids = approved["rules"]
+        if not ids:
+            problems.append("no_eligible_rule")
         else:
-            seasons.add(-1)
-    return seasons
+            if choice and not set(ids).intersection(choice["rules"]):
+                problems.append("identity_conflict")
+            if rule_id is not None and rule_id not in ids:
+                problems.append("source_conflict")
+            if choice and (
+                choice["title"] != approved["title"]
+                or choice["season"] != approved["season"]
+            ):
+                problems.append("stale_binding")
+            if choice and rule_id in ids and rule_id not in choice["rules"]:
+                problems.append("ab_conflict")
+            for rid in ids:
+                bound = rules.get(rid)
+                if (
+                    not bound
+                    or bound["kind"] != "episode"
+                    or bound.get("season_offset", 0)
+                    or any(
+                        bound[k] != approved[k] for k in ("title", "season", "offset")
+                    )
+                ):
+                    problems.append("stale_binding")
+                    break
+            if seasons and seasons != {approved["season"]}:
+                problems.append("season_conflict")
+    if rule_id is None:
+        problems.append("unassigned")
+    elif choice and rule_id not in choice["rules"]:
+        problems.append("ab_conflict")
+    elif not rule or (
+        choice
+        and (rule["title"] != choice["title"] or rule["season"] != choice["season"])
+    ):
+        problems.append("stale_binding")
+    if choice and rule:
+        offset = rule["offset"]
+        if type(offset) is not int or not 1 <= choice["episode"] + offset <= 9999:
+            problems.append("offset_uncertain")
+        else:
+            adjusted = choice["episode"] + offset
+            if target and (
+                target["season"] != choice["season"] or target["episode"] != adjusted
+            ):
+                problems.append("target_episode_conflict")
+            if offset and seasons:
+                # Explicit SxxEyy is already season-relative. A season heading plus
+                # a bare number needs a separate label for the intended destination.
+                explicit = re.search(
+                    r"(?i)S\d{1,2}[\s._-]*EP?\s*\d+", normalized(title)
+                )
+                if explicit or not target:
+                    problems.append("offset_uncertain")
+    return list(dict.fromkeys(problems))
+
+
+def check(prediction, rule_id, page, bindings, rules):
+    findings = issues(prediction, rule_id, page, bindings, rules)
+    return findings[0] if findings else "identity_match"

@@ -54,7 +54,7 @@ printf 'release %s\n' "$rev"
   fi
   cd "$app/releases/$rev"
   /usr/bin/python3 -E -s -B -m unittest discover -s cli/ab_review/tests -q
-  for file in pages bindings; do
+  for file in pages bindings episodes; do
     if [[ ! -e "$work/$file.json" ]]; then
       (set -C; printf '{}\n' > "$work/$file.json")
     fi
@@ -66,7 +66,7 @@ printf 'release %s\n' "$rev"
 )
 ```
 
-预期看到单元测试 `OK`，运行目录及子目录为当前用户的 `0700`，数据文件为 `0600`。如有测试失败、权限不符、陌生的既有文件或软链接，先排查。两个空 JSON 对象只允许生成缺少证据的待复核结果。后续命令都在同一个 Bash 会话执行。
+预期看到单元测试 `OK`，运行目录及子目录为当前用户的 `0700`，数据文件为 `0600`。如有测试失败、权限不符、陌生的既有文件或软链接，先排查。三个空 JSON 对象用于初始化来源、规则绑定与人工季集对照。来源或绑定缺失的记录会保留复核。后续命令都在同一个 Bash 会话执行。
 
 ## 2. 准备凭据和一条样本
 
@@ -104,55 +104,52 @@ docker exec -i AutoBangumi python -B - /app/data/data.db --record "$record" \
   mv "$batch/snapshot.part" "$batch/snapshot.json"
 ```
 
-确认显示 `Sample size: 1` 及 `Dry run`。预览只检查快照版本、数量和目录非空，不能证明证据、候选或 API 可用。导出失败的 `.part` 不得投递。跨机器操作时在运行端设好 `batch` 并对收到的 `snapshot.json` 重新执行预览。对新发布持续复核时，上游每次都要明确交付新记录。反复调用 `--count` 会随机抽取历史记录，无法保证覆盖所有新增条目。
+确认显示 `Sample size: 1` 及 `Dry run`。预览检查快照结构、字段类型、记录和规则主键等，不能证明候选或 API 可用。导出失败的 `.part` 不得投递。跨机器操作时在运行端设好 `batch` 并对收到的 `snapshot.json` 重新执行预览。对新发布持续复核时，上游每次都要明确交付新记录。反复调用 `--count` 会随机抽取历史记录，无法保证覆盖所有新增条目。
 
-**准备本地证据。** 同一时间只运行一个来源采集进程。命令逐条更新已有缓存，若要重新核验旧条目请使用新文件。遇到网络超时或限流先保留缓存，恢复后执行同一命令。
+**准备本地证据。** 同一时间只运行一个来源采集进程。命令逐条更新已有缓存，重新核验旧条目时先备份再加 `--refresh`，会先撤销本批对应的缓存。遇到失败请检查日志，恢复后去掉 `--refresh` 续跑。
 
 ```bash
 /usr/bin/python3 -E -s -B -m cli.ab_review.evidence "$batch/snapshot.json" "$work/pages.json"
 ```
 
-运行主机无法访问蜜柑时，可以在另一台可信机器上用同版本和相同快照，基于原缓存的副本采集。将更新的完整文件传回运行目录的临时文件，检查旧条目和新编号后原子替换。密钥只放在模型主机。按[绑定格式](ab_review.md)编辑 `$work/bindings.json`，核准作品、季、规则号和偏移。核不准的条目直接省略。先暂停收件，再更新这两份文件，以免混用新旧版本。
+运行主机无法访问蜜柑时，可以在另一台可信机器上用同版本和相同快照，基于原缓存的副本采集。将更新的完整文件传回运行目录的临时文件，检查旧条目和新编号后原子替换。密钥只放在模型主机。按[绑定格式](ab_review.md)编辑 `$work/bindings.json`，核准作品、季、规则号和偏移。核不准的条目直接省略。将独立的集号对照保存到 `$work/episodes.json`，暂时没有标注时保留 `{}`。停监听后再同步替换这三份文件，以免混用新旧版本。
 
-每批保留当时的来源、绑定和人工标注副本，记下核准日期、有效期及规则依据。核对是否有重复 JSON 键、冲突编号或缺页。程序不会自动证明网络响应完整、拒绝重复键或检查证据是否过期。撤销绑定后请手动标记旧报告作废，再用更新后的证据离线复算。
+每批保留当时的来源、绑定和人工标注副本，记下核准日期、有效期及规则依据。工具拒绝重复 JSON 键，检查声明的响应长度及作品号、标题冲突。旧缓存中没有解析版本的来源可以回放，但不能追溯核验原页面，建议重新采集。证据有效期仍需人工判断。已移出收件目录的批次需用新证据重新生成报告。
 
 ## 3. 单条试跑和报告验收
 
-以下首条带 `--live` 的命令会计费。先关闭同一状态库的其他工作进程。150 秒是示例为单条批次设置的外部时限。批量运行需要另行评估总时长。
+以下首条带 `--live` 的命令会计费。先关闭同一状态库的其他工作进程。示例中单条尝试的全部模型和搜索请求共用 120 秒时限，150 秒为本次单条命令额外设置的外部时限，批量运行需要另行评估总时长。
 
 ```bash
 cd "$app/current"
 timeout --kill-after=10s 150s /usr/bin/python3 -E -s -B -m cli.ab_review \
-  "$batch/snapshot.json" --state "$work/reviews.sqlite" --level balanced --workers 1 --live
+  "$batch/snapshot.json" --state "$work/reviews.sqlite" --level balanced --workers 1 \
+  --outbox "$work/outbox" --pages "$work/pages.json" --bindings "$work/bindings.json" \
+  --episodes "$work/episodes.json" --timeout 120 --daily-limit 300 --live
 ```
 
-命令退出后独立核对。以下可重复执行，不调用模型。将本批的人工原始集号对照保存为 `$batch/episodes.json`，下列报告和隔离重试会自动使用。若没有该文件，两者都不做人工集号对照。
+命令退出后独立核对。下面命令与监听共用相同的对照文件，可以反复执行，不调用模型。若有人工集号，核对报告中 `counts.episode_labels` 是否符合预期。
 
 ```bash
 report_dir="$(mktemp -d "$batch/report.XXXXXXXX")"
-labels=()
-if [[ -f "$batch/episodes.json" ]]; then
-  labels=(--episodes "$batch/episodes.json")
-fi
 /usr/bin/python3 -E -s -B -m cli.ab_review.report "$batch/snapshot.json" \
   --state "$work/reviews.sqlite" --level balanced --pages "$work/pages.json" \
-  --bindings "$work/bindings.json" "${labels[@]}" --details "$report_dir/details.json"
+  --bindings "$work/bindings.json" --episodes "$work/episodes.json" --details "$report_dir/details.json"
 ```
 
-验收先看 `counts.sample`、`counts.completed` 和 `outcomes`，再核实明细中的 `reason`。出现 `pending` 时报告退出码为 2，其他复核原因也可能返回 0。`done` 只表示处理结束。不要凭进程退出码、`selected` 或 `identity_match` 直接决定投递。
+验收先看 `counts.sample`、`counts.completed`、`counts.system_failures` 和 `outcomes`，再核实明细中的 `state`、首要原因 `reason` 和完整的 `issues`。个别非必填计数为零时可省略。退出码 2 表示仍有未完成项或命令行参数错误，3 表示暂停、失败或结果未知。退出码 0 也可能有业务复核。`done` 只表示模型任务成功返回选择，最终建议取决于独立核对。
 
-- 空绑定应当进入复核。来源明确写第二季、模型选择第一季时应当进入冲突或拒绝给建议。检查异常条目没有 `proposed_episode`。
-- 用相同快照、档位和库重跑，已完成的记录会复用原结果。汇总中的调用数来自既有尝试记录，不能据此推断本次新增费用。
-- 请对照原始发布、实际分季、标题中的集号口径、字幕组和目标文件。下面是已知限制，遇到同类标题请手工确认。
+- 复用相同快照、档位和状态库，已完成的判断不重新调用。报告里的调用统计包含历史尝试与被阻止的请求意图，按第 5 节核对单独的请求账本和服务商账单。
+- 任一冲突或证据不足时都应没有 `proposed_episode`。以下为合成数据的预期结果，可用第 1 节的离线测试复验。
 
-| 需要停下检查的情况 | 为什么需要复核 |
+| 验收场景 | 预期结果 |
 |---|---|
-| 标题为 `北海旅人S02 [13]`，来源页未标季 | 中文与 S 紧邻时季号可能漏检。如果模型、绑定和历史规则都指向第一季，结果可能是 `S01E13` |
-| `S02E13` 已是季内集号，规则偏移为 -12 | 程序会继续计算偏移并建议 `S02E01`。即使人工原始集号标注为 13，也没有校验目标集号 |
-| 标题使用“第 2 期”、`【01-13】`、`EP07-EP08` 或“番外” | 一些写法会漏检，可能把双集当作第 8 集，或把番外当作正片。双模型一致也可能出错 |
-| 同标题多个发布、同集不同版本、修订版 | 标题抽样会丢弃相同标题后续记录。报告没有跨记录占用检查，两个版本可能都建议同一个季集。审计时逐条核对原记录和实际路径 |
-| 同一个蜜柑作品号在页面内出现两个矛盾标题 | 后读到的标题可能覆盖前者。保留原始页面证据，先核实作品和分季，再更新绑定 |
-| 监听报告给出建议，人工集号与之有分歧 | 监听没有独立集号输入。请另跑带 `--episodes` 的离线核对，遇到冲突暂停采纳 |
+| 标题 `北海旅人S02 [13]` 或“第 2 期”，其他证据指向第一季 | 识别标题中的季号并保留冲突 |
+| `S02E13` 已带季内集号，规则偏移为 -12 | 标记 `offset_uncertain`，不建议 `S02E01`。季号加裸数字的连续编号需另核准原始和目标编号 |
+| `【01-13】`、`EP07-EP08` 或“番外” | 即使两个模型判断相同也不建议正片集号 |
+| 同批次内出现同集多版本或相同发布冲突 | 涉及记录均保留复核。跨批次用[全量审计](ab_review.md)查关联记录，另核对文件和做种关系 |
+| 同一个蜜柑作品号在页面内出现两个矛盾标题 | 拒绝矛盾页面。从备份检查原来源，核实后重新采集 |
+| 监听中替换人工标注或撤销绑定 | 下一轮重算，原有建议失效，与相同输入的离线报告一致 |
 
 ## 4. 可选的 systemd 用户服务
 
@@ -176,12 +173,14 @@ NoNewPrivileges=yes
 UnsetEnvironment=DEEPSEEK_API_KEY DEEPSEEK_API_TOKEN
 ExecStartPre=/usr/bin/python3 -E -s -B -m json.tool %h/.local/state/life_tools/ab_review/runtime/pages.json /dev/null
 ExecStartPre=/usr/bin/python3 -E -s -B -m json.tool %h/.local/state/life_tools/ab_review/runtime/bindings.json /dev/null
+ExecStartPre=/usr/bin/python3 -E -s -B -m json.tool %h/.local/state/life_tools/ab_review/runtime/episodes.json /dev/null
 ExecStart=/usr/bin/python3 -E -s -B -u -m cli.ab_review %h/.local/state/life_tools/ab_review/runtime/inbox \
     --state %h/.local/state/life_tools/ab_review/runtime/reviews.sqlite \
     --outbox %h/.local/state/life_tools/ab_review/runtime/outbox \
     --pages %h/.local/state/life_tools/ab_review/runtime/pages.json \
     --bindings %h/.local/state/life_tools/ab_review/runtime/bindings.json \
-    --level balanced --workers 1 --watch --live
+    --episodes %h/.local/state/life_tools/ab_review/runtime/episodes.json \
+    --level balanced --workers 1 --timeout 120 --daily-limit 300 --watch --live
 Restart=no
 TimeoutStopSec=30
 
@@ -192,7 +191,7 @@ UNIT
 )
 ```
 
-检查通过后启动。`Restart=no` 使鉴权失败、限流和损坏输入可被发现，避免自动重启反复消耗重试次数。需要有人监控服务状态和未处理批次。程序没有内置日预算、自动告警或全局停用开关。试用前限定收件批数、时间和费用上限，试用期间检查最后一次成功出报告的时间、未出报告的收件、缺来源占比及账户账单。超预算或报告停滞时暂停投递并停服务。
+检查通过再启动。`Restart=no` 避免限流、鉴权失败和连续错误后循环重启。示例每天按 UTC 零点重置 300 次请求的上限，每次搜索和复判也单独登记。如需限制预留费用，按[说明书](ab_review.md)同时设置 `--daily-budget-fen` 和 `--reserve-fen`，手动命令和服务沿用同一配置。上限按状态库统计，无法约束其他程序或精确预测账单。请监视停服、`Input held`、`Output held`、长时间无报告、异常任务和实际费用。告警由外部监控负责。异常时暂停投递并停服务。
 
 ```bash
 systemctl --user daemon-reload
@@ -208,7 +207,7 @@ loginctl show-user "$(id -u)" -p Linger
 ln "$batch/snapshot.json" "$work/inbox/$(basename "$batch").json"
 ```
 
-等下一轮扫描后检查 `$work/outbox`。输出为 `<摘要>.json`，包含 `summary` 和 `details`。按 `details[].record` 对应 AB 记录，逐项核实。监听不会读取 `episodes.json`。有人工集号时以第 3 节带标注的离线复核为准。不要根据新报告的文件数统计新下载数。确认已收到报告后，将完成的收件文件移出监听目录，保留原批次供复查。
+等下一轮扫描后检查 `$work/outbox`。每个输入路径有一个 `review-<摘要>.json`，单条试跑路径和收件箱路径各有一份。按 `details[].record` 对应 AB 记录，比较 `summary.inputs`、`revision` 和 `supersedes`。相同内容不重复出报告，有变化时原子替换。备份旧报告后再撤销证据。需继续跟踪证据变化时保留收件，完成后移出收件目录并保留原批次。移出的报告只代表当时的核对结果。
 
 ```bash
 ls -lt "$work/outbox"
@@ -234,64 +233,53 @@ try:
     """):
         print("state, attempt, count, earliest due UTC", row)
     errors = Counter(json.loads(row[0]).get("error") for row in
-                     db.execute("SELECT report FROM jobs WHERE state='done'"))
+                     db.execute("""SELECT report FROM jobs WHERE report IS NOT NULL
+                                   AND state IN ('failed','unknown','paused','review','retry')"""))
     errors.pop(None, None)
-    print("Terminal prediction errors", dict(errors))
+    print("Review and failure reasons", dict(errors))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'").fetchone():
+        for row in db.execute("""
+            SELECT status, count(*), sum(reserved) FROM calls
+            WHERE ts >= CAST(strftime('%s','now','start of day') AS INTEGER)
+            GROUP BY status
+        """):
+            print("Today UTC, status, calls, reserved fen", row)
 finally:
     db.close()
 PY
 ```
 
-需先运行过实际批次才会有 SQLite 文件。以上统计针对整个状态库，业务冲突仍需查看具体报告。任务首次被领取才写入库，未入库的收件文件也要核对。必要时保留批次和日志后停服务排查。排查坏输入时用 `/usr/bin/python3 -B -m json.tool "$batch/snapshot.json" /dev/null` 检查语法。将确认异常的收件文件移出后，再启动其他批次。
+实际批次开始后才有 SQLite 文件。`jobs` 反映模型队列，业务冲突看报告。`calls` 在网络请求之前登记，`started` 可能是中断，也可能仍在执行。记录的预留金额只帮助估算。先核对密钥使用方、时间和服务商账单，不能依据本地行数断定已扣款。
 
 | 现象 | 当前行为 | 恢复操作 |
 |---|---|---|
-| 网络超时、HTTP 408/5xx、输出空或截断 | 每次 HTTPS 连接配置 24 秒 I/O 超时。一次判断可能有两次模型调用和一次搜索。没有整条任务硬时限 | 单批命令首次失败后等 60 秒，第二次再等 300 秒，用同一快照、档位和库重跑。正常监听会在到期后的扫描重试 |
-| 请求久不结束 | 300 秒租期只控制何时可重新领取，不会中止旧请求。当前扫描可能一直等它 | 先确认无进展，停止旧进程，检查状态库，租期到期后再启动。单条可用第 3 节的外部时限。服务的 `TimeoutStopSec` 只控制停止过程 |
-| 401/402/403/429 或密钥错误 | 单批中止，监听也会退出。双线程时另一条已开始的任务仍可能继续搜索或复判。缺密钥时可能在启动前直接退出 | 保持单线程，检查凭据、余额及限流原因，确认恢复后再启动。不要自动循环重启。前两次请求错误仍按到期时间重试 |
-| 进程被杀、断电、数据库锁定 | 未写回的任务可能仍为 `running`，旧结果在新领取后无法覆盖新结果。上游收到请求但本地尚未写回时可能重复计费 | 保留原始快照和状态库，核实只剩一个实例、可用磁盘和数据库权限。等待租期后重启或重跑。不可把数据库直接删掉重建 |
-| 第三次仍失败、无效 JSON 回复或模型拒答 | 第三次临时错误以及多种永久错误都会保存为 `done`。连续三次领取后都中断时，下次领取会记录 `abandoned_repeatedly`。原样重跑不会再请求该项 | 先修复根因，再按下方方法隔离重试单条。模型拒答先人工判断候选是否齐全 |
-| 无效快照、文件权限不符、来源文件损坏 | 一条异常输入可以让整个监听进程退出。报告读取证据可能发生在模型调用之后 | 停服务，在私有目录中逐份预览快照和检查 JSON、属主、模式。把确认异常的文件移到 `hold`，根因修复后原子重新投递，再启动服务 |
-| 来源不可用、标注变更、结果冲突 | 缓存不会主动刷新。已处理的快照不会因证据变更而自动重算 | 修复来源或核准的映射后运行第 3 节离线报告。无证据时继续待复核。涉及误归档时先记录原规则、文件、字幕和做种关系，另行审批恢复 |
-| 任务结束但没有报告 | 还有待重试项时整个批次暂不出报告。缺少 `--outbox` 也仅保存预测 | 对照批次执行 `report` 查看 `pending` 和已完成项，检查报告路径、文件权限和日志 |
+| 连接建立前失败、HTTP 408/5xx、空回复或部分格式错误 | `retry` 最多自动重试两次，间隔 60 秒、300 秒。连续三项系统错误会停止当次执行 | 单批等到期后原命令重跑。监听仍在时会重试，到第三次仍失败则记为 `failed`。部分失败也可能发生计费 |
+| 已发送后连接丢失、模型和搜索用完总时限 | 每次 HTTPS I/O 超时 24 秒，默认一次尝试有 120 秒外部调用总时限，子进程超时会被终止。结果不明记为 `unknown` | 原样重跑不会再发该条。核账和检查原因后才考虑显式单条重试 |
+| 401/402/403/429、凭据异常或本地预算耗尽 | 暂停新请求、后续搜索和复判，进程退出。已开始的请求可能完成。日限额暂停至次日 UTC 零点 | 排查限流、余额、权限与账单。修复后等待到期再重启，已失败的按下方重试。缺少密钥可能在启动前退出 |
+| 断电、写入失败或进程被杀 | 单实例锁随进程退出而释放。`running` 租期 300 秒，到期后重新领取时，有预登记的任务转 `unknown`，未登记的任务可恢复，反复中断会转 `failed` | 保存现场，确认无旧进程、检查权限和剩余空间。等租期后用原库运行，核对 `calls` 与 `attempts`。不要直接删除状态库 |
+| `review`、`failed`、`unknown` | 分别为需业务判断、系统失败、结果不明。后两者不计入 `completed` | 业务问题先修来源或对照并离线重算。模型拒答需核对候选。失败任务按需显式重排 |
+| 收件文件损坏、对照表无效、输出路径被占 | 付款前校验。异常输入保留原文件，记录摘要并尽量撤回原建议。其他合法输入继续处理。共享对照损坏会影响所有相关批次 | 暂停投递，核实属主、模式和 JSON。坏输入单独移到 `hold`，输出冲突先核实原文件归属。修好后原子替换。不可使用旧建议 |
+| 证据失效、错分或暂未完成 | 快照仍在收件目录时，替换证据会触发重算。带 `--outbox` 的报告保留未完成项 | 将历史批次按第 3 节重算。实际误归档先保存原路径、规则、字幕及做种关系，另行恢复。程序没有写入权限要求 |
 
-**隔离重试单条。** 仅在确认原任务已终结且确有必要后操作，可能重新计费。替换下方的记录号，使用原快照，单独保存此次重试及报告。不会改写原库的终态。若规则已变，应重新导出该记录并核准新映射。
+**在原库显式重试一条。** 先停止监听并确认故障已解除。选择原快照中的 AB 记录号，保持原档位和原状态库。下列命令可能再次计费，只允许重排 `failed`、`unknown` 或 `paused`，保留原尝试与预留记录。相同发布和标题共享模型任务。整批报告仍会展示其他未决项，退出码可能是 2 或 3。
 
 ```bash
-(
-  set -euo pipefail
-  cd "$app/current"
-  retry_dir="$(mktemp -d "$batch/retry.XXXXXXXX")"
-  printf 'retry %s\n' "$retry_dir"
-  /usr/bin/python3 -B - "$batch/snapshot.json" "$record" "$retry_dir/one.json" <<'PY'
-from pathlib import Path
-import json, sys
-data = json.loads(Path(sys.argv[1]).read_text(encoding="utf8"))
-data["sample"] = [r for r in data["sample"] if r["record"] == int(sys.argv[2])]
-if len(data["sample"]) != 1:
-    raise SystemExit("Expected exactly one record")
-with Path(sys.argv[3]).open("x", encoding="utf8") as out:
-    json.dump(data, out, ensure_ascii=False)
-PY
-  timeout --kill-after=10s 150s /usr/bin/python3 -E -s -B -m cli.ab_review \
-    "$retry_dir/one.json" --state "$retry_dir/retry.sqlite" --level balanced --live
-  labels=()
-  if [[ -f "$batch/episodes.json" ]]; then
-    labels=(--episodes "$batch/episodes.json")
-  fi
-  /usr/bin/python3 -E -s -B -m cli.ab_review.report "$retry_dir/one.json" \
-    --state "$retry_dir/retry.sqlite" --pages "$work/pages.json" \
-    --bindings "$work/bindings.json" "${labels[@]}" --details "$retry_dir/result.json"
-)
+cd "$app/current"
+timeout --kill-after=10s 150s /usr/bin/python3 -E -s -B -m cli.ab_review \
+  "$batch/snapshot.json" --state "$work/reviews.sqlite" --level balanced --workers 1 \
+  --outbox "$work/outbox" --pages "$work/pages.json" --bindings "$work/bindings.json" \
+  --episodes "$work/episodes.json" --timeout 120 --daily-limit 300 \
+  --retry-record "$record" --live
 ```
 
-如果隔离重试再次出现暂时错误，用打印的目录和同一 `retry.sqlite` 继续，切勿每次都新建重试库。人工决定采纳哪份报告，监听器不会自动读取隔离库。
+随后执行第 3 节离线报告。若该项再次进入 `retry`，不要反复重排。可等待到期后用原批次正常重跑，此时批内其他未完成项也可能继续。规则目录改变时先核准新的快照与计费范围。
 
 ## 6. 升级、回滚和停用
 
 1. 先暂停投递并停止监听。确认没有其他单批进程写入，等进行中的请求结束，妥善保管备份。下面的复制操作要求服务已停止。
-2. 在新的已审核提交上重新执行第 1 节的版本安装和测试。已有 `current` 会保留原版本。检查新旧缓存兼容性和计费范围，使用隔离批次试跑。更改规则目录或模型档位可能使整批重新计费。
-3. 确认后切换版本，检查服务日志和一条已知记录。服务单元若有改动，同步更新并执行 `systemd-analyze --user verify "$unit"` 和 `systemctl --user daemon-reload`。
+2. 从旧版升级前，先把旧命名的报告移出活动报告目录归档。首次用新版付费命令打开旧库会迁移队列并新增调用账本，保留历史预测，旧 `running` 保守转为 `unknown`。确认第 1 节已创建 `episodes.json`，合并旧的分批标注并核实冲突。旧页面另行刷新。
+3. 在新的已审核提交上重新执行第 1 节的版本安装和测试。已有 `current` 会保留原版本。检查新旧缓存兼容性和计费范围，使用隔离批次试跑。更改规则目录或模型档位可能使整批重新计费。
+4. 确认后切换版本，检查服务日志和一条已知记录。服务单元若有改动，同步更新并执行 `systemd-analyze --user verify "$unit"` 和 `systemctl --user daemon-reload`。
 
 ```bash
 backup="$(mktemp -d "$app/backup.XXXXXXXX")" && (
@@ -318,15 +306,6 @@ target="$app/releases/$rev"
 )
 ```
 
-回退前保留故障时的新批次和状态。若需恢复旧状态，先把已停用的 `runtime` 移到单独的新目录保全，确认工作路径不存在后再用 `cp -a "$backup/runtime" "$work"` 恢复。需要恢复旧单元时从备份复制并重新加载。逐一核对备份后的新增记录，避免漏跑或重复扣费。确认版本、权限和收件箱后执行 `systemctl --user start ab-review.service`。
+回退前保留故障时的新批次和状态。跨版本回滚时先恢复匹配的状态备份，避免用旧程序打开迁移后的库。先把已停用的 `runtime` 移到单独的新目录保全，确认工作路径不存在后再用 `cp -a "$backup/runtime" "$work"` 恢复。需要恢复旧单元时从备份复制并重新加载。逐一核对备份后的新增记录，避免漏跑或重复扣费。确认版本、权限和收件箱后执行 `systemctl --user start ab-review.service`。
 
 长期停用时运行 `systemctl --user disable --now ab-review.service`，停止外部投递，妥善保存或按需清理私有批次和报告。确认凭据没有其他使用者后再撤销。此服务不改写 AB 或媒体文件，无须为停用复核而还原媒体库。
-
-## 接管下载前仍需完成的工作
-
-这里提供的部署方案到只读复核为止。以下能力尚未实现，开启 `--watch` 也不会生效。
-
-1. 在自动建规前和实际投递前接入同一个持久任务。相同发布和目标只能成功投递一次。异常时保留任务，默认阻止投递并通知人工处理。
-2. 将监听与离线核对统一到同一条证据链。区分连续编号和季内编号，验证目标集号，对多集、矛盾来源、未知分季保留复核。
-3. 给整条任务设置硬时限，遇到限流停止后续调用。隔离坏输入，支持单条重放和失败告警。重启后核实原任务再补投。
-4. 写入前核对下载器任务归属、目标占用、字幕和硬链接，验证原子防覆盖与回滚。用新的独立样本加入故障测试，验收通过后再考虑切换。

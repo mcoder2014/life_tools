@@ -45,13 +45,26 @@ python3 -B -m cli.ab_review "$work/snapshot.json" --state "$work/reviews.sqlite"
 - `--count` 支持 1 到 1000，不能超过去重后的总体。可改为 `--record 123` 复核单条历史记录。只用正片规则作为候选。番外、合集、多集、模糊集数请单独确认。
 - 快照、私有数据库、明细和下文的映射表会透露个人观看偏好，请保存在仓库外。快照不导出订阅地址、下载目录或种子内容。
 
+### 可选的全量冲突审计
+
+抽样会遗漏同名记录。要找出所有可导出的同标题、重复发布和同季集多版本，单独执行下列命令。全量快照最多 100,000 条，只供 `--audit-only` 使用，放进收费监听器也不会触发模型请求。
+
+```sh
+docker exec -i AutoBangumi python -B - /app/data/data.db --audit \
+  < cli/ab_review/sample.py > "$work/history.json" &&
+python3 -B -m cli.ab_review.report "$work/history.json" --audit-only \
+  --details "$work/conflicts.json"
+```
+
+终端输出审计行数、涉及记录数和各类提示的次数。明细只保留有提示的行。`conflicts` 给出每种冲突的其他记录数及最多 20 个关联记录号。多个发布指向同一作品、季、集可能是不同字幕组、片源或修订版。程序只按历史规则和可解析集号推算，不检查真实路径或文件内容。不要据此删除文件。
+
 ## 2. 收集来源并建立独立对照
 
 ```sh
 python3 -B -m cli.ab_review.evidence "$work/snapshot.json" "$work/pages.json"
 ```
 
-该命令按发布标识访问公开蜜柑单集页，每次间隔至少一秒，提取作品编号和标题。只访问固定站点，不跟随跳转。网络或限流中断后可原样续跑。可在另一台能访问该站点的机器执行，再通过安全通道复制结果。要更新已有证据，使用新文件名。
+该命令按发布标识访问公开蜜柑单集页，每次间隔至少一秒，提取作品编号和标题。只访问固定站点，不跟随跳转。网络或限流中断后可原样续跑。可在另一台能访问该站点的机器执行，再通过安全通道复制结果。重新核验时加 `--refresh`，先移除当前快照中对应的旧缓存，失败项保持缺失。续跑时去掉 `--refresh`。新版保存抓取时间、解析器版本和页面摘要，拒绝同一作品号的矛盾标题、多个作品号及可检测的截断响应。旧缓存可回放，`counts.unversioned_pages` 表示没有这些元数据，不能证明原网页通过了新检查。
 
 对照 `pages.json` 和快照中的 `rules`，人工核准每个作品编号的作品、季、允许的规则号及统一的集号偏移。在看模型结果前建立 `bindings.json`。相同名称的重制版、分割放送和续作建议同时核对所用媒体库的分季。下面为虚构结构示例。
 
@@ -68,7 +81,7 @@ python3 -B -m cli.ab_review.evidence "$work/snapshot.json" "$work/pages.json"
 }
 ```
 
-`28` 是来源作品号，`7` 和 `12` 是本地规则号。空数组表示核对过但没有合法候选，尚未核准的作品直接省略。评测时另建 `episodes.json`，按发布标识记录从原始标题独立读出的集号，例如 `{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":19}`。不要把模型返回值或已有历史归属直接当参照答案。
+`28` 是来源作品号，`7` 和 `12` 是本地规则号。空数组表示核对过但没有合法候选，尚未核准的作品直接省略。评测时另建 `episodes.json`，按发布标识记录从原始标题独立读出的集号，例如 `{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":19}`。若要独立核对目标编号，值可以改为 `{"raw":19,"season":2,"episode":7}`。标题写明季号且偏移非零时，必须有与计算结果相符的目标标注。`S02E13` 这类已标季集的标题遇到非零偏移，始终保留复核。不要把模型返回值或已有历史归属直接当参照答案。
 
 ## 3. 执行模型判断
 
@@ -91,7 +104,9 @@ python3 -B -m cli.ab_review "$work/snapshot.json" \
 
 SQLite 保存成功写回的尝试。缓存按策略版本、档位、规则目录、发布标识和标题区分。修改历史归属或人工对照可以离线重算。改变规则目录、档位或新建任务库可能重新计费。
 
-单批命令只跑一轮。网络超时等可重试错误会在 60 秒、300 秒后分别允许再次执行，普通单批需手工重跑。监听器会在后续扫描重试，但遇到鉴权、余额或限流错误会退出。第三次仍失败会以错误原因结束，原样重跑会复用失败结果。恢复步骤见[故障处理](ab_review_deploy.md#recovery)。
+单批命令只跑一轮。临时失败在 60 秒、300 秒后可再次尝试，单批需原命令重跑，监听会按到期时间扫描。每条记录一次尝试的模型与搜索总时限默认 120 秒，`--timeout` 支持 1 到 240 秒。鉴权、额度、限流或连续三条系统错误会停止当前执行。发出请求后超时或进程中断导致计费结果不明时，任务进入 `unknown`，核账后才显式重试。具体状态、退出码与单条恢复见[故障处理](ab_review_deploy.md#recovery)。
+
+同一状态库只允许一个付费进程。`--daily-limit 300` 默认每天最多登记 300 次请求，按 UTC 零点重置。模型、搜索和复判各算一次。可同时传 `--daily-budget-fen 100 --reserve-fen 2`，按每次预留 2 分、每日最多预留 100 分的示例控制请求数。预留值由操作者依据所用模型和用量估算，实际费用以服务商账单为准。所有入口使用同一份库和相同限额，旧版调用不在新账本中。
 
 ## 4. 离线核对与修复
 
@@ -102,19 +117,21 @@ python3 -B -m cli.ab_review.report "$work/snapshot.json" \
   --details "$work/review-01.json"
 ```
 
-`--level` 要和模型运行时一致。两张人工对照表和 `--details` 均可省略。没有来源数据时，可将 `{}` 保存到单独的 `pages.json`，相应记录会留待复核。明细需指定新文件名。终端仅输出汇总，`pending` 表示尚未完成，退出码为 2。
+`--level` 要和模型运行时一致。两张人工对照表和 `--details` 均可省略。没有来源数据时，可将 `{}` 保存到单独的 `pages.json`，相应记录会留待复核。明细需指定新文件名。终端仅输出汇总。退出码 0 表示没有未决任务和系统异常，仍可能需要人工复核。2 表示还有未完成项，3 表示暂停、失败或计费结果不明，1 表示输入、存储或程序错误。参数错误也会返回 2，请同时查看错误输出。
 
 | 结果 | 如何处理 |
 |---|---|
 | `identity_match` | 已通过现有规则检查。仍要检查标题是否含多集、集号是否按季重置以及偏移量是否适用于本次发布 |
-| `unassigned` | 历史记录未关联规则。程序只检查到候选与绑定的规则号有交集，还须核对作品、季、偏移和字幕组 |
+| `unassigned` | 历史记录未关联规则。结合其他提示核对作品、季、偏移和字幕组 |
 | `source_season_conflict`、`season_conflict` | 先检查续作及连续编号。蜜柑的第二季可能被媒体库合并到第一季 |
-| `needs_binding`、`no_source`、`no_eligible_rule` | 补来源缓存、核准作品号或补候选目录 |
+| `needs_binding`、`no_source`、`no_eligible_rule`、`stale_source` | 补来源缓存、核准作品号或补候选目录 |
 | `source_changed`、`source_conflict`、`identity_conflict`、`ab_conflict` | 检查同名作品、来源变动、错误规则或缺失别名 |
-| `stale_binding`、`offset_uncertain`、`episode_conflict` | 核实旧规则、季偏移和分集口径。非零季偏移、非正集号不会自动推算 |
+| `stale_binding`、`offset_uncertain`、`episode_conflict`、`target_episode_conflict` | 核实旧规则、季偏移和分集口径。非零季偏移、非正集号不会自动推算 |
 | `model_unsure`、`model_disagreement`、`episode_uncertain` 等 | 保留记录，人工确认，必要时换档位单条重试 |
 
-`selected` 表示模型给出选择。`correct_work_season_episode` 只比较模型选择与人工作品、季和原始集号对照。即使程序另外发现季号冲突，此计数也可能增加。`outcomes` 还考虑历史归属，每条记录只返回一个原因，可能存在其他未显示的冲突。没有人工集号标注时，程序仍会校对标题里的数字，但无法报告独立集号准确率。
+`selected` 统计模型给出选择的记录。`correct_work_season_episode` 核对作品、季及独立标注的原始集号，排除标题、来源季号或绑定本身的矛盾。历史归属缺失、偏移存疑或同集多版本仍可能计入这项指标。`outcomes` 按每条的首要原因 `reason` 计数，`findings` 统计 `issues` 的全部提示，可能重叠。只有所有检查均通过才提供 `proposed_episode`。`completed` 仅包含已得到判定或业务复核的记录。`review_required` 为其中仍需复核的条数。
+
+同一份快照内，`title_conflict` 表示同标题对应不同发布或规则，`release_conflict` 表示同一发布有不同标题或规则，`duplicate_release` 表示发布重复，`target_conflict` 表示多条发布的历史目标季集相同。所有相关行同时取消建议。跨批次检查须对覆盖相应记录的完整快照执行全量审计。
 
 发现误配时，先保存原任务、规则、路径和做种关系，核对来源及 Emby 实际使用的元数据。修改对照后用原快照重出报告。调整实际文件前另行核实路径占用、同集不同版本、字幕、硬链接和回滚方法。工具不会把任何判断直接转换成文件操作。
 
@@ -126,12 +143,13 @@ cp "$work/snapshot.json" "$work/inbox/batch-01.tmp"
 mv "$work/inbox/batch-01.tmp" "$work/inbox/batch-01.json"
 python3 -B -m cli.ab_review "$work/inbox" --state "$work/reviews.sqlite" \
   --watch --live --outbox "$work/outbox" \
-  --pages "$work/pages.json" --bindings "$work/bindings.json"
+  --pages "$work/pages.json" --bindings "$work/bindings.json" \
+  --episodes "$work/episodes.json" --timeout 120 --daily-limit 300
 ```
 
-每轮扫描结束后等待 15 秒，无新任务时不联网。每份快照使用独立文件名，先写临时文件再原子改名为 `.json`，不要把映射表或明细放进收件目录。输出为私有 JSON，包含 `summary` 和 `details`。输出文件名取决于整份快照和明细，重新导出时随机种子改变可能多出一份报告。监听不读取 `episodes.json`，要使用人工集号对照、更新来源或重新核对，按第 4 步操作。监听期间传入的新任务可能持续产生费用，前台按 Ctrl+C 停止。
+每轮处理完等待 15 秒。每批先写临时文件，再原子改名为独立的 `.json`。将对照表与报告放在收件箱外。没有独立标注时可省略 `--episodes` 或提供空对象。付费前校验快照和指定的证据。坏文件会留在原处并记录错误，其余文件继续处理。监听只消费已有快照，导出和来源采集由上游负责。前台按 Ctrl+C 停止。
 
-监听模式只消费已有快照。上游仍需按需导出新记录并更新来源缓存。正式接入前还需分别验证建规前、投递前两处决策，以及目标文件占用和任务归属。
+同一输入路径对应固定的 `review-<摘要>.json`。收件仍在时，替换来源、绑定或标注会触发重算，已完成的模型判断可复用。报告含 `summary`、`details`、`revision`、`supersedes` 和生成时间。`summary.inputs` 标记版本、档位及输入摘要。结果变化时原子替换，同一位置的旧版会失效，需留档时请先备份。输入失效时写入 `invalid_input`。移出收件箱的历史批次不会自动更新，按第 4 节重新核对。
 
 ## 离线测试
 
