@@ -348,6 +348,7 @@ async def test_protect(ab, case):
                 {
                     "id": 8,
                     "save_path": r["save_path"],
+                    "kind": "conflict",
                     "state": "conflict",
                     "new_task_id": "e" * 40,
                     "old_task_id": None,
@@ -683,6 +684,7 @@ async def test_final_recheck_and_late_activity(ab, case):
     conflict = {
         "id": 1,
         "save_path": "/other",
+        "kind": "conflict",
         "state": "conflict",
         "bangumi_id": None,
         "new_task_id": "b" * 40,
@@ -757,6 +759,7 @@ async def test_conflict_cannot_mask_disappearing_task(ab):
                 {
                     "id": 1,
                     "save_path": "/other",
+                    "kind": "conflict",
                     "state": "conflict",
                     "bangumi_id": None,
                     "new_task_id": "f" * 40,
@@ -767,6 +770,38 @@ async def test_conflict_cannot_mask_disappearing_task(ab):
     ab.inject = inject
     await ab.tick(2)
     assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
+
+
+@pytest.mark.parametrize(
+    "kind,old_task,expected",
+    [
+        ("conflict", None, "超过阈值"),
+        ("replacement", "b" * 40, "超过阈值"),
+        ("replacement", f"{1:040x}", "仍有关联任务"),
+        ("replacement", "invalid", None),
+        ("unknown", "b" * 40, None),
+        (None, "b" * 40, None),
+    ],
+)
+async def test_short_conflict_page_kinds(ab, kind, old_task, expected):
+    await ab.warm()
+    ab.conflicts = [
+        {
+            "id": 1,
+            "kind": kind,
+            "state": "conflict",
+            "save_path": "/other",
+            "bangumi_id": None,
+            "new_task_id": "c" * 40,
+            "old_task_id": old_task,
+        }
+    ]
+    await ab.tick(2)
+    if expected is None:
+        assert ab.query("SELECT status FROM runs ORDER BY day DESC") == ("failed",)
+    else:
+        assert ab.query("SELECT reason FROM checks ORDER BY day DESC") == (expected,)
+    assert bool(ab.deletes) == (expected == "超过阈值")
 
 
 @pytest.fixture
@@ -858,6 +893,9 @@ async def test_local_only_for_opted_in_exactly_full_page(ab, full_page, size):
         "page-dir",
         "page-time",
         "page-type",
+        "page-kind",
+        "page-unknown",
+        "hidden-replacement-bad-hash",
         "hidden-time",
         "hidden-tie",
         "hidden-kind",
@@ -901,6 +939,15 @@ async def test_unverified_full_page_stops_before_delete(ab, full_page, case):
             ab.conflicts[0]["updated_at"] = "2025-01-01T00:00:00Z"
         case "page-type":
             ab.conflicts[2]["bangumi_id"] = 71.0
+        case "page-kind":
+            ab.conflicts[0]["kind"] = "replacement"
+        case "page-unknown":
+            db.execute("UPDATE rename_operation SET kind='bad' WHERE id=150")
+            ab.conflicts[0]["kind"] = "bad"
+        case "hidden-replacement-bad-hash":
+            db.execute(
+                "UPDATE rename_operation SET kind='replacement', old_task_id='?' WHERE id=1"
+            )
         case "hidden-time":
             db.execute("UPDATE rename_operation SET updated_at='0' WHERE id=1")
         case "hidden-tie":

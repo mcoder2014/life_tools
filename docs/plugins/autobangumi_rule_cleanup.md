@@ -4,7 +4,7 @@
 
 ## 安装
 
-使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.1.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
+使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.2.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
 
 1. 停止 AB，完整备份同一时点的 `config/` 和 `data/`，包含 SQLite 伴随文件。将两份备份放在仅管理员可读的位置，先在隔离副本演练恢复。不要让副本连接真实 RSS、下载器或媒体。
 2. 在含有 AB 持久化 `config/` 的目录执行以下命令。首次安装应创建新目录。容器部署时使用映射到容器内 `/app/config` 的宿主目录。确认 AB 运行用户能读插件、能写 `config/plugin-data/`。
@@ -15,14 +15,14 @@
   test -d config
   mkdir -p config/plugins/local
   mkdir config/plugins/local/ab-rule-cleanup
-  unzip ab-rule-cleanup-0.1.1.zip -d config/plugins/local/ab-rule-cleanup
+  unzip ab-rule-cleanup-0.1.2.zip -d config/plugins/local/ab-rule-cleanup
 )
 ```
 
 3. 启动 AB，在设置中允许未签名插件，找到“长期无更新规则清理”。在“用户与访问控制”创建专用 `api` 权限令牌，填入插件表单，保持“启用真删除”关闭，保存并启用插件。确认插件状态为 active，AB 主程序已运行。使用 AB 进程内的本机监听端口，容器外的端口映射不参与。
 4. 令牌具有写权限。SDK 的密码框和读接口掩码不能加密磁盘配置。保护 `config/`、`data/`、备份与后台账号。排障时只分享脱敏的状态和计数。不要上传配置、原始档案、订阅链接或完整宿主日志。
 
-从 0.1.0 升级时先关闭真删、停机并完成上述备份。把原插件目录移出发现目录，按步骤 2 安装完整的新 ZIP。保留原 `config/plugin-data/ab-rule-cleanup/` 及配置。新开关默认关闭。回退到旧版时先关闭真删并停机，另做备份。旧版严格校验配置，需在运行配置中移除插件的 `read_local_conflicts` 字段。切回原插件目录，保留最新档案和完整备份。
+从 0.1.0 或 0.1.1 升级时先关闭真删、停机并完成上述备份。把原插件目录移出发现目录，按步骤 2 安装完整的新 ZIP。保留原 `config/plugin-data/ab-rule-cleanup/` 及配置。从 0.1.1 升级可沿用只读核对开关，首次安装默认关闭。回退时先关闭真删并停机，另做备份。仅回退到 0.1.0 时需在运行配置中移除插件的 `read_local_conflicts` 字段。切回原插件目录，保留最新档案和完整备份。
 
 ## 配置与运行
 
@@ -60,6 +60,7 @@
 
 - 开关只在接口恰好返回 100 条时生效。插件以 AB 工作目录为准，仅对固定 `data/data.db` 开启短时只读连接，使用 `mode=ro`、`query_only` 和一致性读事务。使用现有的 WAL 和 SHM，拒绝软链接。没有自定义路径、写库、修改权限或处理冲突的操作。
 - 为排除内容相似的旧备份，仅统计当前专用令牌在这次 GET 期间的[鉴权使用记录](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/application/auth.py#L51-L66)是否唯一命中。核对规则 ID 与目录，检查整理表、条数和全部冲突的更新时间降序。逐条对照接口首页的 ID、状态、类型、规则 ID、目录、新旧任务哈希及时间。仅在内存中使用这些冲突字段。即使旧 ID 已移除，也按目录和任务哈希独立保护，其它规则可继续观察。
+- 0.1.2 同时识别普通冲突和[版本替换中产生的冲突](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/manager/revision_saga.py#L400-L413)。只接受 `state=conflict` 且 `kind` 为 `conflict` 或 `replacement` 的记录。两类都按规则 ID、保存目录、新任务和可用的旧任务哈希保护关联规则。无关规则仍可观察。未知类型即使只出现在未满页的接口响应里也会停扫。
 - 读不到活动库或伴随文件、鉴权审计未更新、接口不一致、时间重复或异常、字段缺失、查询超时或同轮库文件及冲突发生变化时停止。初筛、临删、删后都核对，删后发现问题保留 `pending`。不能用打开此开关来绕过下载器、白名单或时间门槛。异地副本、其它版本、非标准目录或不支持 WAL 的环境请保持关闭。
 
 ### 真删和重播
@@ -191,7 +192,7 @@ PY
   uv sync --directory "$backend" --frozen --python 3.14
   export PATH="$backend/.venv/bin:$PATH" PYTHONPATH="$backend/src"
   plugins/autobangumi_rule_cleanup/verify.sh
-  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.1.zip
+  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.2.zip
 )
 ```
 

@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx2
 
-from .conflicts import local_snapshot
+from .conflicts import CONFLICT_KINDS, local_snapshot
 
 
 class Stop(Exception):
@@ -241,6 +241,7 @@ class Snapshot:
             if (
                 not path
                 or conflict.get("state") != "conflict"
+                or conflict.get("kind") not in CONFLICT_KINDS
                 or not valid_hash(conflict.get("new_task_id"))
                 or ("bangumi_id" not in conflict or "old_task_id" not in conflict)
                 or (

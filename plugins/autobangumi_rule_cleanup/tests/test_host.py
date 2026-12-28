@@ -57,7 +57,7 @@ def check_restore_example(path):
 @pytest.fixture
 async def isolated(tmp_path, monkeypatch):
     # AB 初次 import 即会写 config，必须先隔离 cwd 和环境变量。
-    package = Path("dist/ab-rule-cleanup-0.1.1.zip").resolve()
+    package = Path("dist/ab-rule-cleanup-0.1.2.zip").resolve()
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
         if key.startswith("AB_"):
@@ -98,6 +98,11 @@ async def isolated(tmp_path, monkeypatch):
         "local-new-hash",
         "local-old-hash",
         "local-success",
+        "local-replacement-page-hash",
+        "local-replacement-150-old-hash",
+        "local-replacement-150-id",
+        "local-replacement-150-path",
+        "local-replacement-success",
         "local-late",
         "late-hash",
         "late-directory",
@@ -112,6 +117,7 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     from module.database import Database
     from module.downloader.client.qb_downloader import QbDownloader
     from module.downloader.download_client import _reset_client_cache
+    from module.manager.revision_saga import RevisionSaga
     from module.manager.torrent import TorrentManager
     from module.models import Bangumi, Config, RenameOperation, RSSItem, Torrent
     from module.plugin import PluginManager, host
@@ -205,36 +211,77 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     monkeypatch.setattr(QbDownloader, "_new_client", lambda self: qb)
 
     local = scenario.startswith("local-")
+    replacements = scenario.startswith("local-replacement-")
+    local_success = scenario in {"local-success", "local-replacement-success"}
 
     async def conflicts(count):
+        planned = []
         async with Database() as db:
             for i in range(count):
-                # 最新 100 条均无关。旧 ID 可能已经不在库，仍要独立检查目录和两个任务哈希。
+                # 最新 100 条的规则 ID 均无关，仍要独立检查目录和两个任务哈希。
                 related = i == 0 and not local
+                replacement = replacements and i in (0, count - 1)
                 owner = 900 + i % 16 if local else 5
-                if related or (scenario == "local-id-101" and i == count - 101):
+                if (
+                    related
+                    or (scenario == "local-id-101" and i == count - 101)
+                    or (scenario == "local-replacement-150-id" and i == 0)
+                ):
                     owner = 3
-                same_path = related or (scenario == "local-path-150" and i == 0)
-                same_new = scenario == "local-new-hash" and i == 0
-                same_old = scenario == "local-old-hash" and i == 0
-                db.add(
-                    RenameOperation(
-                        state="conflict",
-                        downloader_type="qbittorrent:0123456789ab",
-                        bangumi_id=owner,
-                        new_task_id="a" * 40 if same_new else f"{i + 1:040x}",
-                        old_task_id="a" * 40
-                        if same_old
-                        else (None if i < 16 else f"{i + 500:040x}"),
-                        save_path=fields["save_path"]
-                        if same_path
-                        else f"/other/{i % 18}",
-                        source_path=f"example-{i}.mkv",
-                        target_path=f"target-{i}.mkv",
-                        updated_at=now + timedelta(seconds=i, microseconds=i % 2),
-                    )
+                same_path = related or (
+                    scenario in {"local-path-150", "local-replacement-150-path"}
+                    and i == 0
                 )
+                same_new = (scenario == "local-new-hash" and i == 0) or (
+                    scenario == "local-replacement-page-hash" and i == count - 1
+                )
+                same_old = (
+                    scenario in {"local-old-hash", "local-replacement-150-old-hash"}
+                    and i == 0
+                )
+                op = RenameOperation(
+                    state="planned" if replacement else "conflict",
+                    kind="replacement" if replacement else "conflict",
+                    staged_path=f"staged-{i}.mkv" if replacement else None,
+                    downloader_type="qbittorrent:0123456789ab",
+                    bangumi_id=owner,
+                    new_task_id="a" * 40 if same_new else f"{i + 1:040x}",
+                    old_task_id="a" * 40
+                    if same_old
+                    else (None if i < 16 and not replacement else f"{i + 500:040x}"),
+                    save_path=fields["save_path"] if same_path else f"/other/{i % 18}",
+                    source_path=f"example-{i}.mkv",
+                    target_path=f"target-{i}.mkv",
+                    updated_at=now + timedelta(seconds=i, microseconds=i % 2),
+                )
+                db.add(op)
+                if replacement:
+                    planned.append(op)
             await db.commit()
+        # 让 4.0.2 实际取得替换租约并因旧任务消失而转入冲突，固定时钟使两条落在首尾。
+        for op in planned:
+            saga = RevisionSaga()
+            saga.events = []
+            with patch(
+                "module.database.rename_operation.utc_now", return_value=op.updated_at
+            ):
+                await saga._advance_replacement(
+                    operation=op,
+                    info={"hash": op.new_task_id},
+                    prepared=None,
+                    all_infos=[],
+                    bangumi_name="Example",
+                    episode_offset=0,
+                    existing_tags=None,
+                )
+            assert len(saga.events) == 1
+            async with Database() as db:
+                saved = await db.rename_operation.get(op.id)
+                assert (saved.kind, saved.state, saved.old_task_id) == (
+                    "replacement",
+                    "conflict",
+                    op.old_task_id,
+                )
 
     delete = TorrentManager.delete_rule
 
@@ -336,6 +383,9 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
                     assert len(page) == 100 and all(
                         row["bangumi_id"] != 3 for row in page
                     )
+                    if replacements:
+                        assert (page[0]["id"], page[0]["kind"]) == (150, "replacement")
+                        assert page[-1]["id"] == 51
             async with Database() as db:
                 feed = await db.rss.search_id(8)
                 feed.last_checked_at = current.isoformat()
@@ -363,7 +413,7 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
                         "pending",
                     )
                     return
-                if scenario != "local-success":
+                if not local_success:
                     assert results == [("ok", None)] * 3
                     reason = (
                         "仍有关联任务"
@@ -405,7 +455,7 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
         check_restore_example(path)
         assert media.read_text() == "unchanged"
         remove_tasks.assert_not_awaited()
-        if scenario == "local-success":
+        if local_success:
             # 停机后用手册生成的候选库替换隔离宿主的库，重新打开 WAL，验证新快照。
             await isolated.dispose()
             Path("data/data.db").rename("before-restore.db")
@@ -417,6 +467,8 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
             ) as http:
                 restored = await code.Snapshot.read(http, options)
                 assert set(restored.rules) == {3, 5} and len(restored.local[1]) == 150
+                if replacements:
+                    assert restored.local[1][-1]["kind"] == "replacement"
             return
         async with Database() as db:
             assert [r.id for r in await db.bangumi.search_all()] == [5]

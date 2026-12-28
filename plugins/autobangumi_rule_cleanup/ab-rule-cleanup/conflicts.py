@@ -9,6 +9,9 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic
 
+# 4.0.2 的 _replacement_conflict 只改变 state，保留原有的 replacement 类型。
+CONFLICT_KINDS = ("conflict", "replacement")
+
 
 class Unverified(Exception):
     """只传递固定原因，不能带出 SQLite 错误、路径或鉴权数据。"""
@@ -64,7 +67,7 @@ def read_rows(db, page):
             stamp.tzinfo is not None
             or stamp.isoformat(" ", timespec="microseconds") != row["updated_at"]
             or (last is not None and stamp >= last)
-            or row["kind"] != "conflict"
+            or row["kind"] not in CONFLICT_KINDS
             or not re.fullmatch(
                 r"qbittorrent(?::[0-9a-f]{12})?", row["downloader_type"]
             )
