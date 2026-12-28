@@ -61,6 +61,7 @@
 | CLI | `video_subtitle` | `cli/video_subtitle/` | `video_subtitle` | 为单个视频生成简体中文字幕 | [docs/cli/video_subtitle.md](docs/cli/video_subtitle.md) |
 | Experimental CLI | `codex_inspector` | `cli/codex_inspector/` | `codex_inspector` | 本机只读查看 Codex 会话、token 用量、活跃度和记忆内容 | [docs/cli/codex_inspector.md](docs/cli/codex_inspector.md) |
 | Plugin | Alfred Remote Upload | `plugins/alfred_remote_upload/` | `Remote Upload.alfredworkflow` | 将剪贴板图片或 Finder 单文件上传到 SSH 主机，并复制远端路径 | [docs/plugins/alfred_remote_upload.md](docs/plugins/alfred_remote_upload.md) |
+| Plugin | AutoBangumi 规则清理 | `plugins/autobangumi/ab-rule-cleanup/` | `ab-rule-cleanup-0.1.2.zip` | 每天观察聚合订阅的任务接收情况，默认模拟，真删前存档并保留去重 | [安装、验证和恢复](docs/plugins/autobangumi/rule-cleanup.md) |
 | Plugin | Dia Tabs | `plugins/dia_tabs/` | MV3 扩展 + `Dia Tabs.alfredworkflow` | 保存原始网页标题，批量复制链接，通过 Alfred 搜索并精确激活已有标签 | [docs/plugins/dia_tabs.md](docs/plugins/dia_tabs.md) |
 | Plugin | Ulanzi D200X Command Executor | `plugins/unlanzi_d200x/command_executor/` | `.ulanziPlugin` | 每个按键独立配置并执行 macOS Shell 命令 | [插件文档](plugins/unlanzi_d200x/docs/README.md) |
 | Plugin | Emby 字幕插件 | `emby_plugins/video_subtitle/` | `LifeTools.Emby.VideoSubtitle.Emby.dll` | 在 Emby 后台调用 `video_subtitle` 生成字幕 | [docs/plugins/emby_video_subtitle.md](docs/plugins/emby_video_subtitle.md) |
@@ -72,7 +73,7 @@
 | 路径 | 内容 |
 |---|---|
 | `cli/` | 命令行工具源码。Go CLI 和 Python CLI 都放在这里。 |
-| `plugins/` | 独立插件源码。Alfred Workflow 放在这里。 |
+| `plugins/` | 独立插件源码，包括 Alfred Workflow、Dia Tabs、Ulanzi 和 [AutoBangumi](plugins/autobangumi/README.md)。 |
 | `emby_plugins/` | 插件类应用源码。当前只有 Emby 字幕插件。 |
 | `gui/` | GUI 应用源码。当前只有 InterviewTimer macOS App。 |
 | `skills/` | 可单独使用的技能和配套脚本，包括且慢主帖同步。 |
@@ -131,6 +132,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
   cli/video_subtitle/video_subtitle_test.py \
   cli/video_subtitle/lib/*.py
 ```
+
+AutoBangumi 4.0.2 插件的[隔离验证与打包](plugins/autobangumi/README.md#verify)使用 Python 3.14、SDK 0.6.0 和锁定的宿主依赖。安装包可从对应提交的 Python Test Reminder 工作流下载，不随根目录安装脚本或 GitHub Release 分发。
 
 Emby 插件验证：
 
