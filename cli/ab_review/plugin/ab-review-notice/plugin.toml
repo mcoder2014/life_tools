@@ -1,0 +1,9 @@
+[plugin]
+id = "ab-review-notice"
+name = "番剧识别跳过提醒"
+version = "0.1.0"
+sdk = ">=0.6,<0.7"
+entry = "notice_plugin:ReviewNoticePlugin"
+description = "合并只读识别工具的跳过记录，在通知中心提醒。无需确认，不干预下载。"
+permissions = ["fs.read"]
+default_enabled = false

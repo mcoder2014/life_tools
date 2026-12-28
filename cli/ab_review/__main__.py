@@ -8,11 +8,11 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from . import validation, worker
+from . import automatic, evidence, validation, worker
 from .evidence import load, save
 from .identify import LEVELS
 from .report import exit_code, reconcile
-from .sources import Fault, key
+from .sources import EPISODE_SITES, Fault, key
 from .worker import complete, fingerprint, run
 
 
@@ -72,6 +72,33 @@ def reference_paths(args):
     return [getattr(args, name, None) for name in ("pages", "bindings", "episodes")]
 
 
+def write_notice(directory, details):
+    # Alerting is independent of the report and must never change its outcome.
+    try:
+        private(directory)
+        name = fingerprint(sorted(d["record"] for d in details))
+        path = directory / f"skip-{name}.json"
+        body = automatic.notice(details)
+        if path.is_symlink():
+            raise ValueError("unsafe notice")
+        if path.exists():
+            private(path)
+            previous = load(path)
+            if previous == body:
+                return
+            if (
+                not isinstance(previous, dict)
+                or previous.get("version") != 1
+                or "skipped" not in previous
+            ):
+                raise ValueError("unrelated file")
+            save(path, body, replace=True)
+        elif body["skipped"]:
+            save(path, body)
+    except (OSError, TypeError, ValueError, RecursionError) as exc:
+        print("Notice unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+
+
 def process(path, args):
     data = load(path)
     validation.snapshot(data)
@@ -79,6 +106,8 @@ def process(path, args):
         raise ValueError("use report --audit-only for full history")
     if getattr(args, "outbox", None):
         output_info(args.outbox, path)
+    auto = getattr(args, "auto", False)
+    site = getattr(args, "fetch_site", None)
     pages, bindings, episodes = [
         load(ref) if ref else {} for ref in reference_paths(args)
     ]
@@ -87,6 +116,10 @@ def process(path, args):
         print("Sample size:", len(data["sample"]), "Level:", args.level)
         print("Dry run. No paid requests. Use --live to process outstanding rows.")
         return True
+    if site and not complete(data, args.state, args.level):
+        evidence.collect(data, args.pages, site=site)
+        pages = load(args.pages)
+        validation.references(pages, bindings, episodes)
     target = None
     retry = getattr(args, "retry_record", None)
     if retry is not None:
@@ -118,9 +151,20 @@ def process(path, args):
         )
     if args.outbox:
         summary, details = reconcile(
-            data, args.state, args.level, pages, bindings, episodes
+            data, args.state, args.level, pages, bindings, episodes, auto=auto
         )
         publish(args.outbox, path, {"summary": summary, "details": details})
+        if auto:
+            counts = summary["counts"]
+            print(
+                "Suggested:",
+                counts["suggested"],
+                "Skipped:",
+                counts["skipped"],
+                flush=True,
+            )
+            if getattr(args, "notice_dir", None):
+                write_notice(args.notice_dir, details)
         args.result_code = exit_code(summary)
     else:
         states = set(worker.states(data, args.state, args.level))
@@ -133,7 +177,11 @@ def process(path, args):
         raise Fault("Paused. Check credentials, budget, rate limits and failed jobs.")
     if args.result_code == 3:
         print(
-            "System failures or uncertain charges. Inspect the report before retrying.",
+            (
+                "AI check unavailable for some entries. Skipped without changing AutoBangumi."
+                if auto
+                else "System failures or uncertain charges. Inspect the report before retrying."
+            ),
             file=sys.stderr,
         )
     return complete(data, args.state, args.level)
@@ -197,6 +245,21 @@ def main():
     parser.add_argument(
         "--outbox", type=Path, help="private directory for per-batch reports"
     )
+    parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="suggest or skip, no manual labels or downloader changes",
+    )
+    parser.add_argument(
+        "--fetch-site",
+        choices=EPISODE_SITES,
+        help="collect missing public episode pages before new paid jobs",
+    )
+    parser.add_argument(
+        "--notice-dir",
+        type=Path,
+        help="dedicated directory for optional AutoBangumi plugin digests",
+    )
     parser.add_argument("--pages", type=Path)
     parser.add_argument("--bindings", type=Path)
     parser.add_argument("--episodes", type=Path)
@@ -239,6 +302,16 @@ def main():
         help="conservative maximum per request in fen",
     )
     args = parser.parse_args()
+    if args.auto and (not args.pages or args.bindings or args.episodes):
+        parser.error("--auto requires --pages and no manual labels")
+    if (args.notice_dir or args.fetch_site) and not args.auto:
+        parser.error("--notice-dir and --fetch-site require --auto")
+    if args.notice_dir and args.notice_dir.resolve() in {
+        item.resolve()
+        for item in (args.snapshot, args.outbox, args.state.parent, args.pages.parent)
+        if item
+    }:
+        parser.error("use a separate --notice-dir")
     if any(reference_paths(args)) and not args.outbox:
         parser.error("--pages, --bindings and --episodes require --outbox")
     if not 1 <= args.timeout <= 240 or args.daily_limit < 1:

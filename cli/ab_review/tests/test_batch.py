@@ -57,6 +57,23 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn("secret", str(self.data))
         self.assertNotIn("https:", str(self.data))
 
+    def test_ab_signals_do_not_change_model_cache_or_include_deleted_rules(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            db.executescript("""
+                ALTER TABLE bangumi ADD COLUMN needs_review INTEGER DEFAULT 1;
+                ALTER TABLE bangumi ADD COLUMN suggested_episode_offset INTEGER DEFAULT 0;
+                ALTER TABLE bangumi ADD COLUMN suggested_season_offset INTEGER DEFAULT 0;
+            """)
+            current = sample.snapshot(self.path, 2, 123)
+            self.assertEqual(current["ab_signals"], {"8": "metadata"})
+            db.execute("UPDATE bangumi SET suggested_episode_offset=-12")
+            db.commit()
+        changed = sample.snapshot(self.path, 2, 123)
+        self.assertEqual(changed["ab_signals"], {"8": "offset"})
+        self.assertEqual(
+            worker.keys(changed, "balanced"), worker.keys(self.data, "balanced")
+        )
+
     def test_exact_record_and_missing_record(self):
         self.assertEqual(sample.snapshot(self.path, 1, 0, 3)["sample"][0]["record"], 3)
         for record in (4, 5, 9):

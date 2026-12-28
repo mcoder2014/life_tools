@@ -83,8 +83,23 @@ def snapshot(database, count, seed, record=None, *, audit=False):
             )
             if item["season_offset"]:
                 rules[-1]["season_offset"] = item["season_offset"]
+        # This is evidence, not a candidate feature. Keep it out of the model
+        # cache key and never clear AutoBangumi's own flags.
+        signals = {}
+        columns = {x[1] for x in db.execute("PRAGMA table_info(bangumi)")}
+        if {
+            "needs_review",
+            "suggested_season_offset",
+            "suggested_episode_offset",
+        } <= columns:
+            for row in db.execute("""
+                SELECT id,suggested_season_offset,suggested_episode_offset
+                FROM bangumi WHERE deleted=0 AND needs_review=1 ORDER BY id
+            """):
+                signals[str(row[0])] = "offset" if row[1] or row[2] else "metadata"
         return {
             "version": 1,
+            "ab_signals": signals,
             "audit": audit,
             "seed": seed,
             "downloaded": downloaded,

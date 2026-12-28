@@ -8,7 +8,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .sources import PARSER, Fault, fetch
+from .sources import EPISODE_SITES, MIKAN, PARSER, Fault, fetch
 from .validation import loads, references
 
 
@@ -32,7 +32,7 @@ def save(path, data, *, replace=False):
             Path(f.name).unlink(missing_ok=True)
 
 
-def collect(snapshot, out, *, refresh=False):
+def collect(snapshot, out, *, refresh=False, site=MIKAN):
     if out.is_symlink():
         raise ValueError("unsafe cache path")
     cache = load(out) if out.exists() else {}
@@ -54,7 +54,7 @@ def collect(snapshot, out, *, refresh=False):
             continue
         time.sleep(1)
         try:
-            cache[release] = fetch(release)
+            cache[release] = fetch(release, host=site)
         except (Fault, ValueError, TypeError, AttributeError) as exc:
             code = str(exc) if isinstance(exc, Fault) else "invalid_page"
             print("No evidence:", code, flush=True)
@@ -78,11 +78,14 @@ if __name__ == "__main__":
         action="store_true",
         help="invalidate requested releases before refetching",
     )
+    parser.add_argument("--site", choices=EPISODE_SITES, default=MIKAN)
     args = parser.parse_args()
     if args.snapshot.resolve() == args.output.resolve():
         parser.error("use a separate output file")
     try:
-        if not collect(load(args.snapshot), args.output, refresh=args.refresh):
+        if not collect(
+            load(args.snapshot), args.output, refresh=args.refresh, site=args.site
+        ):
             sys.exit("Incomplete cache. Resume with the same arguments.")
     except (ValueError, TypeError, OSError, LookupError) as exc:
         sys.exit("Collection failed: " + type(exc).__name__)

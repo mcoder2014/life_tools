@@ -16,6 +16,7 @@ from .validation import loads
 
 PARSER = 2
 MIKAN = "mikanani.me"
+EPISODE_SITES = (MIKAN, "mikanime.tv")
 DEEPSEEK = "api.deepseek.com"
 FLASH = "deepseek-flash"
 PRO = "deepseek-v4-pro"
@@ -59,7 +60,7 @@ def request(host, route, payload=None):
         headers["Authorization"] = "Bearer " + key()
         headers["Content-Type"] = "application/json"
     elif (
-        host != MIKAN
+        host not in EPISODE_SITES
         or not re.fullmatch(r"/Home/Episode/[a-f0-9]{40}", route)
         or payload is not None
     ):
@@ -186,12 +187,15 @@ def detail(html):
     return {"id": mid, "title": titles.pop()}
 
 
-def fetch(release):
+def fetch(release, host=MIKAN):
     if not re.fullmatch("[a-f0-9]{40}", release):
         raise Fault("invalid_release")
-    html = request(MIKAN, "/Home/Episode/" + release)
+    if host not in EPISODE_SITES:
+        raise Fault("unexpected_endpoint")
+    html = request(host, "/Home/Episode/" + release)
     return {
         **detail(html),
+        "host": host,
         "parser": PARSER,
         "fetched_at": int(time.time()),
         "digest": hashlib.sha256(html.encode()).hexdigest(),

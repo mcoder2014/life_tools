@@ -7,7 +7,7 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from . import validation
+from . import automatic, validation
 from .evidence import load, save
 from .identify import LEVELS, issues, norm, numbers
 from .sources import PARSER
@@ -78,9 +78,13 @@ def audit(snapshot):
     }, conflicts
 
 
-def score(records, snapshot, pages, bindings, episodes):
+def score(records, snapshot, pages, bindings, episodes, *, auto=False):
     validation.snapshot(snapshot)
     validation.references(pages, bindings, episodes)
+    if auto:
+        if bindings or episodes:
+            raise ValueError("automatic mode takes no manual labels")
+        bindings, rejected = automatic.source_bindings(snapshot["rules"], pages)
     counts, outcomes, tokens, findings = Counter(), Counter(), Counter(), Counter()
     rules = {r["id"]: r for r in snapshot["rules"]}
     details = []
@@ -112,6 +116,11 @@ def score(records, snapshot, pages, bindings, episodes):
             "prediction": result,
             "state": state,
         }
+        if auto:
+            signal = snapshot.get("ab_signals", {}).get(str(row["historical_rule"]))
+            if signal:
+                item["ab_signal"] = signal
+                counts["ab_" + signal] += 1
         details.append(item)
         if record and record.get("tag", row["record"]) not in billed:
             billed.add(record.get("tag", row["record"]))
@@ -142,7 +151,15 @@ def score(records, snapshot, pages, bindings, episodes):
             row["title"],
             annotation,
         )
-        if page and page.get("parser", PARSER) != PARSER:
+        if auto:
+            if item.get("ab_signal") == "offset":
+                problems.append("ab_offset_conflict")
+            rejection = automatic.check_source(page, rejected)
+            if rejection:
+                problems = [p for p in problems if p != "needs_binding"]
+                if rejection not in problems:
+                    problems.append(rejection)
+        elif page and page.get("parser", PARSER) != PARSER:
             problems.append("stale_source")
         if state != "done" and not problems:
             problems.append(state)
@@ -180,7 +197,17 @@ def score(records, snapshot, pages, bindings, episodes):
         else:
             item["reason"] = "identity_match"
         outcomes[item["reason"]] += 1
-    counts["review_required"] = counts["completed"] - outcomes["identity_match"]
+        if auto:
+            item["action"] = "suggest" if "proposed_episode" in item else "skip"
+    if auto:
+        counts["suggested"] = outcomes.get("identity_match", 0)
+        counts["skipped"] = len(details) - counts["suggested"]
+        # Automatic title matching cannot serve as independent gold labels.
+        for metric in ("correct_work_season", "correct_work_season_episode"):
+            counts.pop(metric, None)
+        counts["auto_matched"] = counts.pop("bound", 0)
+    else:
+        counts["review_required"] = counts["completed"] - outcomes["identity_match"]
     return {
         "sample_seed": snapshot["seed"],
         "population": snapshot["population"],
@@ -211,12 +238,17 @@ def records(db, tags):
         }
 
 
-def reconcile(snapshot, state, level, pages, bindings, episodes):
+def reconcile(snapshot, state, level, pages, bindings, episodes, *, auto=False):
     db = sqlite3.connect(state.resolve().as_uri() + "?mode=ro", uri=True)
     try:
         db.execute("BEGIN")
         summary, details = score(
-            records(db, keys(snapshot, level)), snapshot, pages, bindings, episodes
+            records(db, keys(snapshot, level)),
+            snapshot,
+            pages,
+            bindings,
+            episodes,
+            auto=auto,
         )
     finally:
         db.close()
@@ -228,6 +260,8 @@ def reconcile(snapshot, state, level, pages, bindings, episodes):
         "bindings": fingerprint(bindings),
         "episodes": fingerprint(episodes),
     }
+    if auto:
+        summary["inputs"]["mode"] = "automatic"
     return summary, details
 
 
@@ -246,6 +280,11 @@ def main():
         action="store_true",
         help="check per-record snapshot for collisions without predictions",
     )
+    p.add_argument(
+        "--auto",
+        action="store_true",
+        help="use exact source matches, skip all unresolved records",
+    )
     p.add_argument("--pages", type=Path)
     p.add_argument("--bindings", type=Path)
     p.add_argument("--episodes", type=Path)
@@ -254,6 +293,8 @@ def main():
         "--details", type=Path, help="New private output file. Contains release titles."
     )
     args = p.parse_args()
+    if args.auto and (args.audit_only or args.bindings or args.episodes):
+        p.error("--auto requires a model report without manual labels")
     data = load(args.snapshot)
     if args.audit_only:
         if not data.get("audit") or any(
@@ -273,6 +314,7 @@ def main():
             load(args.pages),
             load(args.bindings) if args.bindings else {},
             load(args.episodes) if args.episodes else {},
+            auto=args.auto,
         )
     if args.details:
         if args.details.exists() or args.details.is_symlink():

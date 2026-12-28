@@ -50,6 +50,11 @@ def snapshot(data):
     require(isinstance(items, list) and 0 < len(items) <= data["population"])
     require(len(items) <= (100000 if audit else 1000))
     require(isinstance(data.get("rules"), list) and data["rules"])
+    signals = data.get("ab_signals", {})
+    require(isinstance(signals, dict))
+    for key, kind in signals.items():
+        require(isinstance(key, str) and re.fullmatch("[1-9][0-9]{0,18}", key))
+        require(kind in ("offset", "metadata"))
     seen = set()
     for row in items:
         require(isinstance(row, dict) and "historical_rule" in row)

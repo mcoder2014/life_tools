@@ -2,15 +2,15 @@
 
 这份手册适用于 Linux 主机上的 AutoBangumi 4.0.2 历史记录复核。日常抽样、三个模型档位、绑定示例和结果字段见[使用说明书](ab_review.md)。
 
-**当前仅适合有人监督的小规模只读试用。** 建议先跑一条，人工检查后再做限时监听测试。监听器不会自动发现 AB 的新下载。它没有下载器写权限需求，也不会暂停或修复原下载。出现异常时，停止复核服务即可，AB 会照常运行。
+**无人值守使用[第 7 节](#auto)的自动模式。** 完成第 1 节安装及第 2 节凭据配置后即可跳到第 7 节。不需要逐条确认。下方第 2 至 4 节的带标注流程适用于独立评测。两种模式都不控制下载和文件，停用复核后 AB 会照常运行。
 
 | 环节 | 谁负责 | 交接物 |
 |---|---|---|
 | 导出 | 具有 AB 容器访问权限的运维人员，或独立上游任务 | 私有快照。只含已标记下载的记录 |
 | 取证 | 可访问蜜柑的机器 | `pages.json`，从发布标识到作品号和标题 |
-| 核准 | 熟悉媒体库的人员 | `bindings.json`，可另备 `episodes.json` 作对照 |
+| 人工评测专用 | 熟悉媒体库的人员 | `bindings.json`，可另备 `episodes.json` 作对照 |
 | 模型与报告 | 普通 Linux 用户，可访问 DeepSeek 官方接口 | 私有 SQLite 状态和 JSON 报告 |
-| 处置 | 人工检查冲突及实际文件 | 工具不会执行命名、投递或入库操作 |
+| 自动模式 | 保存建议或跳过，可选站内提醒 | 工具不会执行命名、投递或入库操作 |
 
 ## 1. 安装和离线验收
 
@@ -66,7 +66,7 @@ printf 'release %s\n' "$rev"
 )
 ```
 
-预期看到单元测试 `OK`，运行目录及子目录为当前用户的 `0700`，数据文件为 `0600`。如有测试失败、权限不符、陌生的既有文件或软链接，先排查。三个空 JSON 对象用于初始化来源、规则绑定与人工季集对照。来源或绑定缺失的记录会保留复核。后续命令都在同一个 Bash 会话执行。
+预期看到单元测试 `OK`，运行目录及子目录为当前用户的 `0700`，数据文件为 `0600`。如有测试失败、权限不符、陌生的既有文件或软链接，先排查。三个空 JSON 对象用于初始化来源、规则绑定与人工季集对照。带标注评测中，来源或绑定缺失的记录会保留复核。自动模式只需要来源缓存。后续命令都在同一个 Bash 会话执行。
 
 ## 2. 准备凭据和一条样本
 
@@ -92,6 +92,8 @@ stat -c '%a %U %n' "$keyfile"
 ```
 
 只检查可读性和格式。确认文件权限为 `0600`。密钥轮换后重启服务。检查公开标题和别名，剔除私人备注。程序的模式过滤无法保证识别全部隐私信息。
+
+**以下为可选的标注评测流程。** 日常无人值守请转到[自动模式](#auto)。
 
 **导出一条。** 在有权限的操作端执行下面命令，把 123 换成已标记下载且有蜜柑详情页的记录号。若导出与模型不在同一台主机，通过已授权的私有通道仅传输快照，在运行用户的 `$work/batches` 下新建批次目录。不要给监听进程增加容器权限。
 
@@ -309,3 +311,68 @@ target="$app/releases/$rev"
 回退前保留故障时的新批次和状态。跨版本回滚时先恢复匹配的状态备份，避免用旧程序打开迁移后的库。先把已停用的 `runtime` 移到单独的新目录保全，确认工作路径不存在后再用 `cp -a "$backup/runtime" "$work"` 恢复。需要恢复旧单元时从备份复制并重新加载。逐一核对备份后的新增记录，避免漏跑或重复扣费。确认版本、权限和收件箱后执行 `systemctl --user start ab-review.service`。
 
 长期停用时运行 `systemctl --user disable --now ab-review.service`，停止外部投递，妥善保存或按需清理私有批次和报告。确认凭据没有其他使用者后再撤销。此服务不改写 AB 或媒体文件，无须为停用复核而还原媒体库。
+
+<a id="auto"></a>
+## 7. 自动跳过、增量导出和可选通知
+
+日常使用只需要第 1 节安装、准备专用密钥和本节配置。`--auto` 不读人工绑定、集号文件。先在独立私有目录做小批量验收。正式运行时用一次基线初始化排除全部旧记录，防止上线当天把全部历史送给模型。全程不调用下载、移库或改规则接口。
+
+### 从同一台主机导出新增记录
+
+下面在 AB 所在主机执行。运行导出任务的用户须有可用的容器读取权限。示例假设该操作端能直接执行 `docker exec`，且运行 `feed` 的用户是私有工作目录属主。如果必须分权，由授权的导出端负责管道左侧，右侧使用复核工具的普通用户。不要把 Docker 套接字挂入监听进程。全量历史只经本机管道在内存中处理。
+
+```bash
+cd "$app/current"
+umask 077
+mkdir -p "$work/notices"
+ab_review_export_new() (
+  set -euo pipefail
+  docker exec -i AutoBangumi python -B - /app/data/data.db --audit \
+    < cli/ab_review/sample.py |
+    /usr/bin/python3 -E -s -B -m cli.ab_review.feed \
+      --cursor "$work/seen.json" --inbox "$work/inbox" "$@"
+)
+ab_review_export_new --init
+```
+
+首次预期 `Baseline ready 0`。`seen.json` 保存记录号和发布标识组合的摘要，不含标题和订阅链接。再次初始化会拒绝覆盖。后续可把上面的函数定义和下方命令保存到同一个 Bash 脚本，按第 1 节恢复 `app`、`work` 和工作目录。用现有定时器每 10 分钟执行一次。定时脚本不含 `--init`。
+
+```bash
+ab_review_export_new
+```
+
+每轮只导出新增且符合条件的记录，每批最多 100 条。较小记录号晚些时候才标记为已下载也能被发现。同一记录已处理后只改变标题或规则不会重新投递。清理旧记录不会让保留项重新计费。同一记录号后来对应全新的发布标识时，视作新任务。AB 内删除记录不会同步删除本工具的私有报告和历史快照。收件成功才推进游标。数据库重建、目录迁移或导出范围大幅变化前先停定时器，备份并核实游标，防止把旧记录当新增。报告和收件目录请按自己的保留期归档。
+
+### 启用后台监听
+
+`pages.json` 初始值为 `{}`，第 1 节已创建。若曾使用旧版无来源域名的缓存，请先备份再按说明书刷新，或使用新的空缓存。示例选择蜜柑备用站点。缺少页面、网络问题、模型不确定或原生偏移冲突时不自动采用推算的季集。
+
+```bash
+cd "$app/current"
+/usr/bin/python3 -E -s -B -u -m cli.ab_review "$work/inbox" \
+  --state "$work/reviews.sqlite" --outbox "$work/outbox" \
+  --auto --pages "$work/pages.json" --fetch-site mikanime.tv \
+  --notice-dir "$work/notices" \
+  --level balanced --workers 1 --timeout 120 --daily-limit 300 --watch --live
+```
+
+常驻时复用第 4 节用户单元，删除对 `bindings.json`、`episodes.json` 的两行 `ExecStartPre`，将 `ExecStart` 中的 `--bindings` 和 `--episodes` 两行替换成以下内容，保留 `--pages` 和最后一行运行参数。先停掉前台命令，检查单元再启动。如果不需要站内通知，省略 `--notice-dir` 即可。
+
+```ini
+    --auto --fetch-site mikanime.tv \
+    --notice-dir %h/.local/state/life_tools/ab_review/runtime/notices \
+```
+
+每条只有给建议或跳过两种结果。收到提醒无需处理。第 5 节的系统错误退出码和限流停机策略仍生效，复核服务停机不会影响 AB。运维层面仍需监控进程、输入和费用。重启前检查限流、账户、权限等故障。提前退出、没有生成报告的进程故障无法保证生成站内消息。
+
+### 可选的 AB 通知中心插件
+
+[插件源码](../../cli/ab_review/plugin/ab-review-notice/notice_plugin.py) 和 [清单](../../cli/ab_review/plugin/ab-review-notice/plugin.toml) 面向 AB 4.0.2、SDK 0.6.x。只注册[定时任务](https://www.autobangumi.org/dev/plugins/points/scheduled-task.html)，不注册下载、过滤或重命名钩子。
+
+1. 先检查 [AB 本地插件授权范围](https://www.autobangumi.org/feature/plugins.html)。此处提供本地源码，未签名。AB 默认拒绝运行此类插件。允许未签名插件是宿主级开关，会影响其他本地或 pip 插件。未决定信任前保持关闭，复核工具照常工作。
+2. 把整个 `cli/ab_review/plugin/ab-review-notice` 目录安装到 AB 的 `/app/config/plugins/local/ab-review-notice/`。该目录直接包含 `plugin.toml` 和 `notice_plugin.py`。将宿主机 `$work/notices` 单独只读挂入 `/app/config/plugin-data/ab-review-notice/incoming`。确保容器用户能读取 `0700` 目录和 `0600` 文件，必要时对齐运行用户。不共享工作目录、模型密钥、状态库、完整报告或媒体目录。
+3. 按官方插件指南重新加载宿主，核实所有本地插件后才允许并启用「番剧识别跳过提醒」。插件首次等待 30 秒，之后每 15 分钟汇总过去 24 小时内的新增跳过记录。相同记录号在 48 小时内合并去重。一条消息显示总数、原因及最多 5 个 AB 记录号，不带标题、文件路径、链接或模型原文。
+4. 插件通过 [SystemEvent](https://www.autobangumi.org/dev/plugins/events.html) 发布，AB 先写站内通知中心，再处理外部推送。只需站内提醒时，保持 AB 外部通知关闭。若将来启用外部渠道，AB 也可能转发这些消息。SDK 异步发布没有送达回执，插件停机超过一天、消息入库失败或共享目录不可读都可能漏报，完整结果以本地报告为准。
+5. 停用时关闭此插件、取消通知目录挂载并从服务参数移除 `--notice-dir`。没有其他受信任插件依赖该开关时可恢复禁用未签名插件。停用整套工具时再停增量定时器和用户服务。无需修改 AB 的任务、规则和文件。
+
+内置 `offset_review` 和这个插件的提醒相互独立。AB 自带的提示可能只是连载集数暂时超过 TMDB 记录。程序不替用户应用偏移，不清除原有标记。[AB 4.0.2 的通知路由](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/api/notification.py) 支持读取、已读、删除和测试推送，未提供创建任意站内消息的接口。
