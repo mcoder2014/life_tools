@@ -213,6 +213,8 @@ class Snapshot:
             self.busy_ids.update(
                 int(i) for i in re.findall(r"\bab:([0-9]+)\b", task["tags"])
             )
+        # 复核任务是否保留只看下载器。整理冲突中的同一 hash 不能证明任务还在。
+        self.downloads = self.task_hashes.copy()
         # list_conflicts(limit=100) 只返回最新一页，无 total，也没有翻页参数。
         # 满页时不能排除更早的冲突恰好指向候选，整轮停止。
         if len(conflicts) >= 100:

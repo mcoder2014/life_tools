@@ -1,7 +1,6 @@
 """AutoBangumi 4.0.2 原生插件。"""
 
 import asyncio
-import fcntl
 import sqlite3
 from datetime import datetime
 from typing import Annotated
@@ -46,7 +45,12 @@ class RuleCleanup(Plugin[Options]):
 
     async def setup(self):
         self.stopped = False
+        self.owner = False
+        self.unsafe = True
         self.ledger = Ledger(self.ctx.data_dir)
+        self.owner = self.ledger.observe()
+        if not self.owner:
+            self.ctx.log.warning("已有清理实例运行，本实例不调度扫描")
         self.blocked, self.unsafe = self.ledger.load_archives()
         if self.unsafe:
             self.ctx.log.error("档案校验失败，已暂停清理，请从备份恢复")
@@ -56,7 +60,7 @@ class RuleCleanup(Plugin[Options]):
     async def teardown(self):
         self.stopped = True
         if hasattr(self, "ledger"):
-            self.ledger.db.close()
+            self.ledger.close(self.owner and not self.unsafe)
 
     @provider(points.SCHEDULED_TASK, id="daily")
     def daily(self):
@@ -77,16 +81,11 @@ class RuleCleanup(Plugin[Options]):
 
     async def tick(self):
         now = local_now()
-        if self.stopped or now.strftime("%H:%M") != self.config.at:
+        if not self.owner or self.stopped or now.strftime("%H:%M") != self.config.at:
             return
         try:
-            with (self.ctx.data_dir / "scan.lock").open("a") as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return
-                if self.ledger.start(now, self.config):
-                    await self.run_once(now)
+            if self.ledger.start(now, self.config):
+                await self.run_once(now)
         except Exception:  # noqa: BLE001 — SDK 会记录未捕获异常的原文
             # SDK 会把抛出的异常文本记入日志，禁止把外部错误信息传给它。
             self.ctx.log.error("无法锁定或记录清理任务，请核对私有目录及运行记录")
@@ -132,11 +131,15 @@ class RuleCleanup(Plugin[Options]):
         timestamp = int(now.timestamp())
         previous = self.ledger.previous(now)
         snapshot = await Snapshot.read(client)
+        # 在获取快照之后判断源的新鲜度，允许读取期间完成的正常 RSS 刷新。
+        observed_at = local_now()
         checks, candidates = [], []
         for rid in sorted(snapshot.rules):
             try:
                 rule = snapshot.rules[rid]
-                feed = snapshot.rule_source(rule, self.config.protected_ids, now)
+                feed = snapshot.rule_source(
+                    rule, self.config.protected_ids, observed_at
+                )
                 rows = await history(client, rid)
                 evidence = snapshot.evidence(rule, feed, rows, self.blocked)
             except Protect as e:
@@ -213,7 +216,7 @@ class RuleCleanup(Plugin[Options]):
             verified = after.evidence(rule, feed, rows, set())
         except Protect as e:
             raise Stop(f"删除后待核对 {rid}，{e}") from None
-        if verified != evidence or not latest.task_hashes <= after.task_hashes:
+        if verified != evidence or not latest.downloads <= after.downloads:
             raise Stop("删除后订阅或下载任务发生变化")
         self.ledger.confirmed(day)
         self.ctx.log.info("已核实删除规则 %d，保留 %d 个去重标识", rid, len(keys))

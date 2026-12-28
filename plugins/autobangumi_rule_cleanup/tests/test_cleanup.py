@@ -703,3 +703,95 @@ async def test_final_recheck_and_late_activity(ab, case):
         assert not ab.deletes
     else:
         assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
+
+
+@pytest.mark.parametrize("kind", ["write-error", "crash", "healthy"])
+async def test_observation_survives_only_clean_reload(ab, kind):
+    await ab.warm()
+    if kind == "write-error":
+        with patch.object(
+            ab.obj.ledger, "touch", side_effect=sqlite3.OperationalError()
+        ):
+            ab.obj.accept(
+                TorrentInfo("新投递", torrent(2)["url"]), None, SimpleNamespace(id=1)
+            )
+        assert ab.obj.unsafe
+    if kind == "crash":
+        # 模拟进程直接退出，只释放系统资源，不执行正常 teardown。
+        ab.obj.ledger.db.close()
+        ab.obj.ledger.lock.close()
+    else:
+        await ab.obj.teardown()
+    await ab.obj.setup()
+    await ab.tick(2)
+    if kind == "healthy":
+        assert len(ab.deletes) == 1
+    else:
+        assert not ab.deletes
+        assert ab.query("SELECT reason FROM checks ORDER BY day DESC") == ("新基线",)
+        await ab.tick(3)
+        assert not ab.deletes
+        await ab.tick(4)
+        assert len(ab.deletes) == 1
+
+
+async def test_conflict_cannot_mask_disappearing_task(ab):
+    ab.tasks = [task()]
+    await ab.warm()
+
+    def inject(path):
+        if path.startswith("bangumi/delete"):
+            ab.tasks.clear()
+            ab.conflicts.append(
+                dict(
+                    id=1,
+                    save_path="/other",
+                    state="conflict",
+                    bangumi_id=None,
+                    new_task_id="f" * 40,
+                    old_task_id=None,
+                )
+            )
+
+    ab.inject = inject
+    await ab.tick(2)
+    assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
+
+
+async def test_rss_can_refresh_during_snapshot(ab):
+    original = ab.respond
+    clock = start
+
+    def respond(req):
+        nonlocal clock
+        if req.url.path.endswith("/rss"):
+            clock += timedelta(seconds=3)
+            ab.feeds[0]["last_checked_at"] = clock.isoformat()
+        return original(req)
+
+    def client(**kwargs):
+        return client_class(transport=httpx2.MockTransport(respond), **kwargs)
+
+    with (
+        patch.object(plugin, "local_now", lambda: clock),
+        patch.object(httpx2, "AsyncClient", client),
+    ):
+        await ab.obj.tick()
+    assert ab.query("SELECT reason FROM checks") == ("新基线",)
+
+
+async def test_review_flag_after_fetching_history(ab):
+    await ab.warm()
+    count = 0
+
+    def inject(path):
+        nonlocal count
+        if path == "bangumi/1/torrents":
+            count += 1
+            if count == 2:
+                ab.rules[0]["needs_review"] = True
+
+    ab.inject = inject
+    await ab.tick(2)
+    assert count == 2 and not ab.deletes
+    assert ab.query("SELECT status FROM runs ORDER BY day DESC") == ("failed",)

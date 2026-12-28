@@ -1,5 +1,6 @@
 """仅使用 ctx.data_dir 内独立的 SQLite 文件，不连接宿主数据库。"""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -40,10 +41,38 @@ class Ledger:
                 PRIMARY KEY(day, rid)
             );
             CREATE TABLE IF NOT EXISTS activity(rid INTEGER PRIMARY KEY, generation INTEGER);
+            CREATE TABLE IF NOT EXISTS observer(id INTEGER PRIMARY KEY, epoch INTEGER, dirty INTEGER);
             CREATE TABLE IF NOT EXISTS archives(
                 day TEXT PRIMARY KEY, rid INTEGER, state TEXT, sha256 TEXT, payload TEXT
             );
         """)
+
+    def observe(self):
+        # 先持久化未正常结束的标记，再接受匹配。磁盘满时不能指望还能写入失败记录。
+        # 进程退出自动释放锁，只有正常 teardown 且所有活动写入成功才清除标记。
+        self.lock = self.path.with_suffix(".lock").open("a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.lock.close()
+            return False
+        with self.db:
+            self.epoch = self.db.execute("""
+                INSERT INTO observer VALUES(1,0,1)
+                ON CONFLICT(id) DO UPDATE SET epoch=epoch+dirty,dirty=1
+                RETURNING epoch
+            """).fetchone()[0]
+        return True
+
+    def close(self, healthy):
+        try:
+            if healthy:
+                with self.db:
+                    self.db.execute("UPDATE observer SET dirty=0 WHERE id=1")
+        finally:
+            self.db.close()
+            if hasattr(self, "lock"):
+                self.lock.close()
 
     def start(self, now, config):
         day = now.date().isoformat()
@@ -83,7 +112,7 @@ class Ledger:
         row = self.db.execute(
             "SELECT generation FROM activity WHERE rid=?", (rid,)
         ).fetchone()
-        return row[0] if row else 0
+        return self.epoch, row[0] if row else 0
 
     def previous(self, now):
         # 漏跑、失败、前一天没有该规则或明显时钟跳变，都不能延续观察期。
