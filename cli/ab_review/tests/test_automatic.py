@@ -315,3 +315,20 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
                 "arbitrary",
                 str(event.payload() if hasattr(event, "payload") else event),
             )
+            beat = folder / "health.json"
+            now = int(module.time.time())
+            for state, stamp, expected in (
+                ("ok", now, 2),
+                ("ok", now, 2),
+                ("ok", now - 1801, 3),
+                ("paused", now, 3),
+                ("ok", now, 4),
+            ):
+                beat.write_text(
+                    json.dumps({"version": 1, "time": stamp, "state": state})
+                )
+                await plugin.digest()
+                self.assertEqual(context.bus.publish.call_count, expected)
+            self.assertEqual(
+                context.bus.publish.call_args.args[0].kind, "ab-review-notice.connected"
+            )

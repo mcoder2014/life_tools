@@ -17,12 +17,17 @@ def load(path):
         return loads(handle.read())
 
 
-def save(path, data, *, replace=False):
+def save(path, data, *, replace=False, notice_gid=None):
     with tempfile.NamedTemporaryFile(
         dir=path.parent, mode="w", encoding="utf8", delete=False
     ) as f:
         try:
             json.dump(data, f, ensure_ascii=False, indent=2)
+            if notice_gid is not None:
+                if os.fstat(f.fileno()).st_gid != notice_gid:
+                    raise ValueError("unexpected notice file group")
+                f.flush()
+                os.fchmod(f.fileno(), 0o640)
             f.close()
             if replace:
                 os.replace(f.name, path)

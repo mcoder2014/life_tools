@@ -3,6 +3,7 @@
 import argparse
 import os
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import closing
@@ -72,31 +73,53 @@ def reference_paths(args):
     return [getattr(args, name, None) for name in ("pages", "bindings", "episodes")]
 
 
-def write_notice(directory, details):
+def notice_file(directory, name, gid=None):
+    """Only anonymous notifications may cross to a different service group."""
+    meta = directory.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.getuid():
+        raise ValueError("unsafe notice directory")
+    if gid is None:
+        private(directory)
+    elif meta.st_gid != gid or stat.S_IMODE(meta.st_mode) not in (0o2750, 0o750):
+        raise ValueError("expected a dedicated group-readable directory")
+    path = directory / name
+    if path.exists() or path.is_symlink():
+        existing = path.lstat()
+        if (
+            not stat.S_ISREG(existing.st_mode)
+            or existing.st_uid != os.getuid()
+            or existing.st_nlink != 1
+            or existing.st_size > 65536
+            or stat.S_IMODE(existing.st_mode) != (0o600 if gid is None else 0o640)
+            or (gid is not None and existing.st_gid != gid)
+        ):
+            raise ValueError("unsafe notice file")
+    return path
+
+
+def write_notice(directory, details, gid=None):
     # Alerting is independent of the report and must never change its outcome.
     try:
-        private(directory)
         name = fingerprint(sorted(d["record"] for d in details))
-        path = directory / f"skip-{name}.json"
+        path = notice_file(directory, f"skip-{name}.json", gid)
         body = automatic.notice(details)
-        if path.is_symlink():
-            raise ValueError("unsafe notice")
         if path.exists():
-            private(path)
             previous = load(path)
             if previous == body:
-                return
+                return True
             if (
                 not isinstance(previous, dict)
                 or previous.get("version") != 1
                 or "skipped" not in previous
             ):
                 raise ValueError("unrelated file")
-            save(path, body, replace=True)
+            save(path, body, replace=True, notice_gid=gid)
         elif body["skipped"]:
-            save(path, body)
+            save(path, body, notice_gid=gid)
+        return True
     except (OSError, TypeError, ValueError, RecursionError) as exc:
         print("Notice unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+        return False
 
 
 def process(path, args):
@@ -164,7 +187,9 @@ def process(path, args):
                 flush=True,
             )
             if getattr(args, "notice_dir", None):
-                write_notice(args.notice_dir, details)
+                args.notice_ok = write_notice(
+                    args.notice_dir, details, getattr(args, "notice_gid", None)
+                )
         args.result_code = exit_code(summary)
     else:
         states = set(worker.states(data, args.state, args.level))

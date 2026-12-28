@@ -80,6 +80,50 @@ class Skipped(SystemEvent):
         )
 
 
+def read_heartbeat(folder, now):
+    if folder.is_symlink():
+        return "error"
+    path = folder / "health.json"
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 256:
+            return "error" if path.exists() else None
+        data = json.loads(path.read_bytes())
+        ts = data["time"]
+        if (
+            data["version"] != 1
+            or type(ts) is not int
+            or ts > now + 60
+            or data["state"] not in ("ok", "error", "paused")
+        ):
+            return "error"
+        return data["state"] if now - ts <= 1800 else "stale"
+    except (OSError, TypeError, ValueError, KeyError):
+        return "error"
+
+
+@dataclass(frozen=True)
+class Connected(SystemEvent):
+    kind: ClassVar[str] = "ab-review-notice.connected"
+
+    def describe(self):
+        return (
+            "番剧自动核对已连接",
+            "后台会核对新增记录。无法判断时跳过并汇总提醒，原下载流程不受影响，无需确认。",
+        )
+
+
+@dataclass(frozen=True)
+class Unavailable(SystemEvent):
+    kind: ClassVar[str] = "ab-review-notice.unavailable"
+    severity: ClassVar[str] = "warning"
+
+    def describe(self):
+        return (
+            "番剧自动核对暂不可用",
+            "后台任务暂停、发生错误或超过 30 分钟没有更新。AutoBangumi 继续按原流程下载。",
+        )
+
+
 class ReviewNoticePlugin(Plugin):
     @provider(points.SCHEDULED_TASK, id="digest")
     def task(self):
@@ -87,9 +131,16 @@ class ReviewNoticePlugin(Plugin):
 
     async def digest(self):
         now = int(time.time())
-        rows, invalid = await asyncio.to_thread(
-            read_recent, self.ctx.data_dir / "incoming", now + 1
-        )
+        folder = self.ctx.data_dir / "incoming"
+        current = await asyncio.to_thread(read_heartbeat, folder, now)
+        previous = await self.ctx.kv.get("health", None)
+        # A standalone listener without the monitor has no heartbeat contract.
+        if current is not None or previous is not None:
+            healthy = current == "ok"
+            if healthy != previous:
+                self.ctx.bus.publish(Connected() if healthy else Unavailable())
+                await self.ctx.kv.set("health", healthy)
+        rows, invalid = await asyncio.to_thread(read_recent, folder, now + 1)
         if invalid:
             self.ctx.log.warning("跳过 %d 份格式异常的提醒文件", invalid)
         seen = await self.ctx.kv.get("recent", {})

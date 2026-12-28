@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for newly downloaded AutoBangumi releases every five minutes
+
+[Timer]
+OnStartupSec=60s
+OnUnitInactiveSec=5min
+AccuracySec=10s
+Unit=ab-review-monitor.service
+
+[Install]
+WantedBy=timers.target

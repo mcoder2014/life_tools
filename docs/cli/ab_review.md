@@ -8,6 +8,8 @@
 
 ## 不用逐条确认的运行方式
 
+在 Linux 主机上可使用[五分钟定时任务与状态提醒](ab_review_deploy.md#monitor)，首次初始化排除已有下载。后台按需请求模型，AB 插件只读取跳过摘要和心跳。
+
 ```mermaid
 flowchart LR
     A[AutoBangumi 现有下载流程] --> B[标记已下载]

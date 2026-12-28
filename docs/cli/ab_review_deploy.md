@@ -315,7 +315,61 @@ target="$app/releases/$rev"
 <a id="auto"></a>
 ## 7. 自动跳过、增量导出和可选通知
 
-日常使用只需要第 1 节安装、准备专用密钥和本节配置。`--auto` 不读人工绑定、集号文件。先在独立私有目录做小批量验收。正式运行时用一次基线初始化排除全部旧记录，防止上线当天把全部历史送给模型。全程不调用下载、移库或改规则接口。
+日常使用只需要第 1 节安装、准备专用密钥和本节配置。Linux 本机可读 AB 数据库时优先选择下方的[单个定时任务](#monitor)，无需另外常驻监听或另设导出脚本。后面的独立导出与监听是另一种部署方式，两者选一种，避免重复计费。`--auto` 不读人工绑定、集号文件。先在独立私有目录做小批量验收。正式运行时用一次基线初始化排除全部旧记录，防止上线当天把全部历史送给模型。全程不调用下载、移库或改规则接口。
+
+<a id="monitor"></a>
+### 推荐方式，Linux 本机单个定时任务
+
+[定时器](../../cli/ab_review/systemd/ab-review-monitor.timer)每 5 分钟运行一次[后台任务](../../cli/ab_review/systemd/ab-review-monitor.service)，启动后首次调度约 1 分钟。使用带 SQLite 只读权限的普通用户，服务不需要 Docker 套接字、管理员权限、下载器凭据或 AB 密码。新建专用状态目录，和先前的抽样、审计及监听目录隔离。不要把状态目录、报告、密钥放进 AB 的配置目录。
+
+检查以下前提后再执行命令。
+
+- 第 1 节已创建 `$app/current`，第 2 节已准备单独的密钥文件。先用同版本镜像和空数据演练插件。检查 AB 原有健康状态及外部通知开关，备份配置、版本和数据库。筹备插件时请先阅读下方[宿主授权说明](#notice-plugin)。
+- 服务用户能用 SQLite `mode=ro` 打开本地 AB 数据库，能读取相邻的 WAL 和共享内存文件。不要给服务授予数据库写权限，不要以 `immutable=1` 忽略正在使用的 WAL。
+- 建立独立的提醒目录。输出只有记录号、固定类别及心跳，不含明细。服务与容器账号不同时，以服务用户为目录属主，组设为 AB 进程在宿主机对应的 GID，目录设为 `2750`。服务仅在文件实际继承指定组时写入 `0640` 摘要。没有组共享需求时可直接用 `0700` 和 `0600`，并从单元和初始化命令中去掉 `--notice-gid`。完整报告始终为 `0600`。
+- 建议把提醒目录只读挂入容器的 `/app/config/plugin-data/ab-review-notice/incoming`。已有配置卷时也可以在卷内单独建立此目录，AB 进程通过组权限读取。检查容器重启时不会强制更改目录属主。不得把插件代码目录当作提醒目录。
+
+在 `~/.config/life_tools/ab-review-monitor.conf` 写入下列四个非机密配置，文件权限 `0600`。路径和组号为示例，须按实际挂载与容器身份替换。不要在此处添加 API 密钥。
+
+```ini
+AB_DATABASE=/srv/ab/data/data.db
+AB_NOTICE_DIR=/srv/ab/config/plugin-data/ab-review-notice/incoming
+AB_NOTICE_GID=1000
+AB_EPISODE_SITE=mikanime.tv
+```
+
+首次安装时，使用与上述配置相同的实际值。初始化不联网、不计费、不发送通知，二次初始化拒绝覆盖旧游标。初始化成功后从独立终端验证用户管理器可以运行并检查单元，按实际需求配置退出登录后运行。
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  cd "$app/current"
+  runtime="$HOME/.local/state/life_tools/ab_review/monitor"
+  units="$HOME/.config/systemd/user"
+  mkdir -p "$units"
+  /usr/bin/python3 -E -s -B -m cli.ab_review.monitor \
+    --database /srv/ab/data/data.db --runtime "$runtime" --init \
+    --notice-dir /srv/ab/config/plugin-data/ab-review-notice/incoming \
+    --notice-gid 1000 --fetch-site mikanime.tv
+  for kind in service timer; do
+    name="ab-review-monitor.$kind"
+    test ! -e "$units/$name"
+    install -m 600 "cli/ab_review/systemd/$name" "$units/$name"
+  done
+  systemd-analyze --user verify "$units/ab-review-monitor.service" "$units/ab-review-monitor.timer"
+  systemctl --user daemon-reload
+  systemctl --user enable --now ab-review-monitor.timer
+  systemctl --user start ab-review-monitor.service
+  systemctl --user list-timers ab-review-monitor.timer
+)
+```
+
+每轮固定一个只读快照。只处理新增记录，使用 `balanced`、单线程、每条模型与搜索合计 120 秒、每日最多 120 次预登记请求。系统单次运行总上限 20 分钟。已出报告且提醒文件写入成功的批次进入 `archive`。通知写入失败，保留输入文件，后续重用模型结果。计费不明时没有自动重发。鉴权或连续故障触发 30 分钟暂停，定时器继续采集和更新状态，日限额仍以 UTC 日为准。
+
+后台更新 `health.json`。插件首次读到健康心跳时向通知中心发送连接提醒，出现暂停、故障或心跳超过 30 分钟时合并提醒一次，恢复后发一次连接消息。未使用本定时任务的旧版收件目录从未有心跳时不提醒断线。AB 容器或插件本身停机时无法主动报告故障。
+
+**验收和回退。** 用 `systemctl --user show ab-review-monitor.service -p Result -p ExecMainStatus` 确认退出码为 0，检查下一次调度、心跳时间、AB 健康状态和通知中心。启动时不应提交存量。若无法验收，立即运行 `systemctl --user disable --now ab-review-monitor.timer` 和 `systemctl --user stop ab-review-monitor.service`。撤回本次插件目录，仅恢复本次改过的插件开关，保留其他设置及运行期间新增下载，不用旧库覆盖实时数据库。核对原镜像、健康状态和原任务仍在。保留私有状态供排障，切换代码和单元时参考第 6 节。
 
 ### 从同一台主机导出新增记录
 
@@ -365,12 +419,13 @@ cd "$app/current"
 
 每条只有给建议或跳过两种结果。收到提醒无需处理。第 5 节的系统错误退出码和限流停机策略仍生效，复核服务停机不会影响 AB。运维层面仍需监控进程、输入和费用。重启前检查限流、账户、权限等故障。提前退出、没有生成报告的进程故障无法保证生成站内消息。
 
+<a id="notice-plugin"></a>
 ### 可选的 AB 通知中心插件
 
 [插件源码](../../cli/ab_review/plugin/ab-review-notice/notice_plugin.py) 和 [清单](../../cli/ab_review/plugin/ab-review-notice/plugin.toml) 面向 AB 4.0.2、SDK 0.6.x。只注册[定时任务](https://www.autobangumi.org/dev/plugins/points/scheduled-task.html)，不注册下载、过滤或重命名钩子。
 
 1. 先检查 [AB 本地插件授权范围](https://www.autobangumi.org/feature/plugins.html)。此处提供本地源码，未签名。AB 默认拒绝运行此类插件。允许未签名插件是宿主级开关，会影响其他本地或 pip 插件。未决定信任前保持关闭，复核工具照常工作。
-2. 把整个 `cli/ab_review/plugin/ab-review-notice` 目录安装到 AB 的 `/app/config/plugins/local/ab-review-notice/`。该目录直接包含 `plugin.toml` 和 `notice_plugin.py`。将宿主机 `$work/notices` 单独只读挂入 `/app/config/plugin-data/ab-review-notice/incoming`。确保容器用户能读取 `0700` 目录和 `0600` 文件，必要时对齐运行用户。不共享工作目录、模型密钥、状态库、完整报告或媒体目录。
+2. 把整个 `cli/ab_review/plugin/ab-review-notice` 目录安装到 AB 的 `/app/config/plugins/local/ab-review-notice/`。该目录直接包含 `plugin.toml` 和 `notice_plugin.py`。将宿主机 `$work/notices` 单独只读挂入 `/app/config/plugin-data/ab-review-notice/incoming`。同账号使用 `0700` 目录和 `0600` 文件，跨账号请采用上方的专用组方案。不共享工作目录、模型密钥、状态库、完整报告或媒体目录。
 3. 按官方插件指南重新加载宿主，核实所有本地插件后才允许并启用「番剧识别跳过提醒」。插件首次等待 30 秒，之后每 15 分钟汇总过去 24 小时内的新增跳过记录。相同记录号在 48 小时内合并去重。一条消息显示总数、原因及最多 5 个 AB 记录号，不带标题、文件路径、链接或模型原文。
 4. 插件通过 [SystemEvent](https://www.autobangumi.org/dev/plugins/events.html) 发布，AB 先写站内通知中心，再处理外部推送。只需站内提醒时，保持 AB 外部通知关闭。若将来启用外部渠道，AB 也可能转发这些消息。SDK 异步发布没有送达回执，插件停机超过一天、消息入库失败或共享目录不可读都可能漏报，完整结果以本地报告为准。
 5. 停用时关闭此插件、取消通知目录挂载并从服务参数移除 `--notice-dir`。没有其他受信任插件依赖该开关时可恢复禁用未签名插件。停用整套工具时再停增量定时器和用户服务。无需修改 AB 的任务、规则和文件。
