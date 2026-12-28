@@ -5,6 +5,7 @@ import base64
 import importlib
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,46 +23,46 @@ client_class = httpx2.AsyncClient
 
 
 def rule(i):
-    return dict(
-        id=i,
-        official_title=f"样例剧{i}",
-        title_raw=f"Test Series {i}",
-        season=1,
-        group_name="Demo",
-        episode_type="episode",
-        archived=True,
-        deleted=False,
-        needs_review=False,
-        save_path=f"/demo/Series{i}/Season 1",
-        rss_link=f" , {feed}, ,",
-        downloader_id=None,
-    )
+    return {
+        "id": i,
+        "official_title": f"样例剧{i}",
+        "title_raw": f"Test Series {i}",
+        "season": 1,
+        "group_name": "Demo",
+        "episode_type": "episode",
+        "archived": True,
+        "deleted": False,
+        "needs_review": False,
+        "save_path": f"/demo/Series{i}/Season 1",
+        "rss_link": f" , {feed}, ,",
+        "downloader_id": None,
+    }
 
 
 def torrent(i, owner=1):
-    return dict(
-        id=i,
-        refer_id=owner,
-        rss_id=5,
-        name=f"样例发布 {i}",
-        url=f"https://example.invalid/Download/{i:040x}.torrent",
-        qb_hash=None,
-        downloader_id="default",
-        downloaded=True,
-    )
+    return {
+        "id": i,
+        "refer_id": owner,
+        "rss_id": 5,
+        "name": f"样例发布 {i}",
+        "url": f"https://example.invalid/Download/{i:040x}.torrent",
+        "qb_hash": None,
+        "downloader_id": "default",
+        "downloaded": True,
+    }
 
 
 def task(**changes):
     return dict(
-        dict(
-            downloader_id="default",
-            name="Other",
-            tags="",
-            hash="f" * 40,
-            save_path="/demo/Unrelated",
-            progress=0.1,
-            state="downloading",
-        ),
+        {
+            "downloader_id": "default",
+            "name": "Other",
+            "tags": "",
+            "hash": "f" * 40,
+            "save_path": "/demo/Unrelated",
+            "progress": 0.1,
+            "state": "downloading",
+        },
         **changes,
     )
 
@@ -71,16 +72,20 @@ class Backend:
         self.rules = [rule(1)]
         self.rows = {1: [torrent(1)]}
         self.feeds = [
-            dict(
-                id=5,
-                url=feed,
-                aggregate=True,
-                enabled=True,
-                connection_status="healthy",
-                last_checked_at=start.isoformat(),
-            )
+            {
+                "id": 5,
+                "url": feed,
+                "aggregate": True,
+                "enabled": True,
+                "connection_status": "healthy",
+                "last_checked_at": start.isoformat(),
+            }
         ]
-        self.tasks, self.conflicts, self.calls = [], [], []
+        self.tasks, self.conflicts, self.calls = (
+            [task(hash="d" * 40, name="Unrelated")],
+            [],
+            [],
+        )
         self.inject = lambda path: None
 
     def respond(self, req):
@@ -169,6 +174,7 @@ async def ab(tmp_path):
         {"days": True},
         {"port": 65536},
         {"delete_enabled": "true"},
+        {"trust_empty_downloads": "true"},
         {"delete_enabled": 1},
         {"protected_ids": ["1,2"]},
         {"protected_ids": ["01"]},
@@ -334,14 +340,14 @@ async def test_protect(ab, case):
             ab.inject = change
         case "conflict":
             ab.conflicts = [
-                dict(
-                    id=8,
-                    save_path=r["save_path"],
-                    state="conflict",
-                    new_task_id="e" * 40,
-                    old_task_id=None,
-                    bangumi_id=None,
-                )
+                {
+                    "id": 8,
+                    "save_path": r["save_path"],
+                    "state": "conflict",
+                    "new_task_id": "e" * 40,
+                    "old_task_id": None,
+                    "bangumi_id": None,
+                }
             ]
         case "tag":
             ab.tasks = [task(tags="extra, ab:1")]
@@ -669,14 +675,14 @@ async def test_activity_during_delete_requires_manual_check(ab):
 )
 async def test_final_recheck_and_late_activity(ab, case):
     await ab.warm()
-    conflict = dict(
-        id=1,
-        save_path="/other",
-        state="conflict",
-        bangumi_id=None,
-        new_task_id="b" * 40,
-        old_task_id=None,
-    )
+    conflict = {
+        "id": 1,
+        "save_path": "/other",
+        "state": "conflict",
+        "bangumi_id": None,
+        "new_task_id": "b" * 40,
+        "old_task_id": None,
+    }
     full = [dict(conflict, id=i + 1, new_task_id=f"{i + 800:040x}") for i in range(100)]
     if case == "full":
         ab.conflicts = full
@@ -736,21 +742,21 @@ async def test_observation_survives_only_clean_reload(ab, kind):
 
 
 async def test_conflict_cannot_mask_disappearing_task(ab):
-    ab.tasks = [task()]
+    ab.tasks.append(task())
     await ab.warm()
 
     def inject(path):
         if path.startswith("bangumi/delete"):
-            ab.tasks.clear()
+            ab.tasks.pop()
             ab.conflicts.append(
-                dict(
-                    id=1,
-                    save_path="/other",
-                    state="conflict",
-                    bangumi_id=None,
-                    new_task_id="f" * 40,
-                    old_task_id=None,
-                )
+                {
+                    "id": 1,
+                    "save_path": "/other",
+                    "state": "conflict",
+                    "bangumi_id": None,
+                    "new_task_id": "f" * 40,
+                    "old_task_id": None,
+                }
             )
 
     ab.inject = inject
@@ -795,3 +801,118 @@ async def test_review_flag_after_fetching_history(ab):
     await ab.tick(2)
     assert count == 2 and not ab.deletes
     assert ab.query("SELECT status FROM runs ORDER BY day DESC") == ("failed",)
+
+
+@pytest.mark.parametrize("stage", ["simulation", "initial", "recheck", "after"])
+async def test_global_empty_snapshots_interrupt_observation(ab, stage):
+    assert not ab.obj.config.trust_empty_downloads
+    if stage != "simulation":
+        await ab.warm()
+    lists = 0
+
+    def inject(path):
+        nonlocal lists
+        if path == "downloader/torrents":
+            lists += 1
+            if (
+                lists
+                == {"simulation": 1, "initial": 1, "recheck": 2, "after": 3}[stage]
+            ):
+                return httpx2.Response(200, json=[])
+
+    ab.inject = inject
+    await ab.tick(2)
+    status, reason = ab.query("SELECT status,reason FROM runs ORDER BY day DESC")
+    assert status == "failed" and "空列表" in reason
+    if stage == "after":
+        assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
+    else:
+        assert not ab.deletes and not ab.obj.ledger.unresolved()
+        await ab.tick(3)
+        assert ab.query("SELECT reason FROM checks ORDER BY day DESC") == ("新基线",)
+
+
+async def test_explicit_empty_snapshot_still_needs_observation_and_delete_opt_in(ab):
+    ab.tasks.clear()
+    ab.obj.config.days = 1
+    ab.obj.config.trust_empty_downloads = True
+    for i in range(3):
+        await ab.tick(i)
+    assert not ab.deletes and ab.query(
+        "SELECT reason FROM checks ORDER BY day DESC"
+    ) == ("超过阈值",)
+    ab.obj.config.delete_enabled = True
+    ab.inject = lambda path: (
+        httpx2.Response(200, json=False) if path == "check/downloader" else None
+    )
+    await ab.tick(3)
+    assert not ab.deletes
+    ab.inject = lambda path: None
+    for i in range(4, 7):
+        await ab.tick(i)
+    assert len(ab.deletes) == 1
+
+
+async def test_kept_reobserve_only_original_id_without_losing_replay(ab):
+    ab.rules.append(rule(2))
+    ab.rows[2] = [torrent(2, 2)]
+    await ab.warm()
+    await ab.tick(2)
+    ab.inject = lambda path: (
+        httpx2.Response(403) if path.startswith("bangumi/delete") else None
+    )
+    await ab.tick(3)
+    assert ab.query("SELECT state FROM archives WHERE rid=2") == ("pending",)
+    ab.inject = lambda path: None
+    path = ab.obj.ledger.path
+
+    async def resolve(old, new):
+        await ab.obj.teardown()
+        with closing(sqlite3.connect(path)) as db, db:
+            (checksum,) = db.execute(
+                "SELECT sha256 FROM archives WHERE rid=2"
+            ).fetchone()
+            assert (
+                db.execute(
+                    "UPDATE archives SET state=? WHERE day=? AND rid=? AND state=? AND sha256=?",
+                    (new, "2025-01-04", 2, old, checksum),
+                ).rowcount
+                == 1
+            )
+        await ab.obj.setup()
+        for i in (1, 2):
+            assert not ab.obj.accept(
+                TorrentInfo("再播", torrent(i)["url"]), None, SimpleNamespace(id=99)
+            ).accept
+
+    await resolve("pending", "kept")
+    for day in range(4, 7):
+        await ab.tick(day)
+    assert ab.query("SELECT reason FROM checks WHERE rid=2 ORDER BY day DESC") == (
+        "曾清理的资源重新关联",
+    )
+    assert len(ab.deletes) == 2
+    await resolve("kept", "reobserve")
+    ab.rules.append(rule(3))
+    ab.rows[3] = [torrent(2, 3)]
+    await ab.tick(7)
+    assert ab.query("SELECT reason FROM checks WHERE rid=3 ORDER BY day DESC") == (
+        "曾清理的资源重新关联",
+    )
+    assert ab.query("SELECT reason FROM checks WHERE rid=2 ORDER BY day DESC") == (
+        "新基线",
+    )
+    ab.rules.pop()
+    del ab.rows[3]
+    await ab.tick(8)
+    assert len(ab.deletes) == 2
+    await ab.tick(9)
+    assert len(ab.deletes) == 3
+    assert ab.query("SELECT count(*) FROM archives WHERE state='deleted'") == (2,)
+    await ab.obj.teardown()
+    await ab.obj.setup()
+    for i in (1, 2):
+        assert ab.obj.blocked["url:" + torrent(i)["url"]] is None
+        assert not ab.obj.accept(
+            TorrentInfo("再播", torrent(i)["url"]), None, SimpleNamespace(id=99)
+        ).accept

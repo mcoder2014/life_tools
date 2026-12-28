@@ -161,7 +161,7 @@ class Snapshot:
     """同一轮共享下载器、规则、RSS 列表。删除前另取新快照。"""
 
     @classmethod
-    async def read(cls, client):
+    async def read(cls, client, trust_empty):
         status = await request(client, "status")
         if status.get("version") != "4.0.2" or status.get("status") is not True:
             raise Stop("仅支持运行中的 AB 4.0.2")
@@ -174,11 +174,18 @@ class Snapshot:
             raise Stop("需要单个 qBittorrent 实例")
         if await request(client, "check/downloader") is not True:
             raise Stop("下载器不可达")
+        rules = by_id(await request(client, "bangumi/get/all"))
+        feeds = by_id(await request(client, "rss"))
+        tasks = await request(client, "downloader/torrents")
+        # 4.0.2 会将 qB 的 503 + {} 转成 200 + []，登录探测仍能成功。
+        # 所有快照共用此门槛，包括删除后的复查；空列表不构成默认的无活动证据。
+        if tasks == [] and not trust_empty:
+            raise Stop("下载器返回全局空列表，无法排除接口故障")
         return cls(
             default,
-            by_id(await request(client, "bangumi/get/all")),
-            by_id(await request(client, "rss")),
-            await request(client, "downloader/torrents"),
+            rules,
+            feeds,
+            tasks,
             by_id(await request(client, "downloader/rename-conflicts")),
         )
 
@@ -321,7 +328,11 @@ class Snapshot:
                 and normal(row["name"]) not in self.busy_names,
                 "仍有关联任务",
             )
-            require(not (replay_keys(row) & blocked), "曾清理的资源重新关联")
+            # 只有人工确认未删并明确恢复观察的原 ID 可以再次建立基线。
+            require(
+                all(blocked.get(k, rid) == rid for k in replay_keys(row)),
+                "曾清理的资源重新关联",
+            )
             seen.add(h)
         return {
             "rule": rule,

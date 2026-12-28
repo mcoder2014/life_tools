@@ -1,6 +1,6 @@
 # AutoBangumi 规则清理插件
 
-适用于 **AutoBangumi 4.0.2、SDK 0.6.0、单个 qBittorrent 实例**。每天检查一次聚合订阅下的历史规则。默认模拟，只写插件私有记录。启用真删后每天至多清理一条。作用是减少旧别名干扰，不能保证阻止串番或规则重建。
+适用于 **AutoBangumi 4.0.2、SDK 0.6.0、单个 qBittorrent 实例**。每天检查一次聚合订阅下的历史规则。默认模拟，插件只发 GET 请求并写私有观察记录。AB 鉴权时仍可能更新令牌的最后使用时间。启用真删后每天至多清理一条。作用是减少旧别名干扰，不能保证阻止串番或规则重建。
 
 ## 安装
 
@@ -31,6 +31,7 @@
 | 每天执行时间 | 04:00 | AB 进程本地时间，24 小时制 HH:MM，容器需核对时区 |
 | 连续未见新接收任务的天数 | 180 | 1 至 3650，累计秒数严格超过天数乘以 86400 才入选 |
 | 白名单 | 空 | 按规则数字 ID 添加标签，如逐个输入 `12`、`35` 并回车。保护该 ID，移除后重新观察 |
+| 信任全局空任务列表（有误删风险） | 关 | 单独确认后允许在整个 `Bangumi` 分类没有任务时累计观察期。此项不启用真删 |
 | 启用真删除 | 关 | 仅打开时允许 DELETE。关闭后保留以往真删档案的去重保护 |
 
 调度器每 30 秒检查一次，只在设定分钟内运行。重启、重复调度或修改时间不会在同一当地日期再次执行，错过不补跑。当日失败也不重试。示例：在隔离实例保持模拟，把时间设为几分钟后。首次正常检查只建基线。若每天正好间隔 24 小时，第 180 天仍在观察，第 181 天才是候选。先看几轮记录，再决定是否打开真删。模拟期的有效证据会沿用，降低天数可能让已有候选在下次检查直接进入删除流程。
@@ -43,6 +44,10 @@
 - 历史种子必须非空且全部有接收证据。已移除 qB 任务、`qb_hash` 为空的老记录可入选。规则的 RSS 链接按逗号拆开、去空段、去重，必须精确对应一个启用、健康且最近 12 小时内检查过的聚合源。检查时间以读取完快照后的时钟为准，允许检查过程中刚完成的 RSS 刷新。允许旧行缺失 `rss_id`，显式冲突则保护。缺失下载器标识只按唯一的 `default` 实例处理。
 - 连续成功的每日检查比较整条规则、来源配置、全部关联种子和新匹配计数。新投递、行变化、过滤钩子看到未拦截的匹配都会重新计时。后者有意包括可能投递失败的匹配。漏日、失败、保护、间隔超出 20 至 28 小时均打断观察。两次扫描间发生且未经过钩子、也未留下记录的活动无法检测。
 - 下载器必须通过实时连通检查和任务列表查询。检查 AB 可见的 `Bangumi` 分类，按标签、哈希、标题、种子名、同目录或上下级目录判断关联。仍有关联时，即使仅做种也保护。还保护下载器整理冲突、同名或同别名、共享路径、待复核、非正片、禁用、独立源、混合源、资源标识不明确等规则。归档规则仍可能匹配，可以入选。跨分类、外部下载器、目录映射别名或未记录的手工任务无法通过本接口完整识别，有这些情况时加入白名单或保持模拟。
+
+**全局空列表默认中断观察。** 单条旧规则无任务、实例中仍有其它任务时可以正常观察。整个 `Bangumi` 分类为空时，即使连通检查成功，AB 也无法区分真正空闲与故障。[4.0.2 的 qB 适配器](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/downloader/client/qb_downloader.py#L274-L294)遇到 HTTP 503 和空对象时，[汇总接口](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/downloader/download_client.py#L598-L633)可能给出 HTTP 200 和空数组。默认在模拟和临删复查阶段停止，本轮不计入观察期。若删除后才遇到空列表，档案保留为 `pending`。
+
+只有在可靠直连、能独立确认列表确实为空，且已验证故障能正确上报时，才考虑打开“信任全局空任务列表”。开启即接受故障伪装成空列表导致误删的风险。此项不会跳过连通性、连续观察、白名单或删后任务保留检查。来源健康度也只能依据 AB 提供的证据。RSS 站点返回 HTTP 503 时，宿主仍可能给出 `healthy` 和新鲜的 `last_checked_at`。这两个字段不能证明上游正常，订阅异常或长期缺少预期更新时请关闭真删并核对实际来源。
 
 [4.0.2 的整理冲突查询](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/database/rename_operation.py#L368-L375)只显示最新 100 条，没有总数和下一页。**返回 100 条或冲突信息不完整时，整轮停止。** 即使当前页面没有目标规则，也不能排除较早的关联冲突。不要为消除提示而清空冲突。
 
@@ -63,7 +68,7 @@ db=config/plugin-data/ab-rule-cleanup/cleanup.sqlite3
 sqlite3 -readonly -header -column "$db" <<'SQL'
 SELECT day,mode,days,status,target,reason FROM runs ORDER BY day DESC LIMIT 10;
 SELECT rid,datetime(since,'unixepoch') AS since_utc,reason FROM checks
- WHERE day=(SELECT max(day) FROM checks) ORDER BY rid;
+ WHERE day=(SELECT max(day) FROM runs) ORDER BY rid;
 SELECT day,rid,state,sha256 FROM archives ORDER BY day DESC LIMIT 10;
 SQL
 ```
@@ -75,6 +80,26 @@ SQL
 ```bash
 sqlite3 "$db" "UPDATE archives SET state='deleted' WHERE day='2025-07-01' AND rid=12 AND state='pending'; SELECT changes();"
 ```
+
+### 仅让确认未删的规则重新观察
+
+例如 DELETE 返回 403，经核对规则和种子均完整，可把上一步 SQL 的目标状态换成 `kept`。这会解除全局待查暂停，**仍长期保护关联这些资源的规则**。仅修好令牌或重启不会使该规则再次入选。
+
+若要重新观察，保持真删关闭。先在受控环境逐项核对原 ID、规则、目录、源和全部种子 ID、URL 与档案一致，确认没有部分删除、规则重建或 ID 复用。停机备份后只改插件库的那一条 `kept`。用上面查到的日期、规则 ID 和完整 SHA-256 替换下例，保留所有条件。不要清空档案表、改 `deleted` 行或删除整个插件库。
+
+```bash
+sqlite3 -bail "$db" <<'SQL'
+BEGIN IMMEDIATE;
+UPDATE archives SET state='reobserve'
+ WHERE day='2025-07-01' AND rid=12 AND state='kept'
+   AND sha256='替换为已核对的完整摘要';
+SELECT changes();
+SELECT day,rid,state,sha256 FROM archives WHERE day='2025-07-01' AND rid=12;
+COMMIT;
+SQL
+```
+
+只在变更数为 1、状态为 `reobserve` 且摘要未变时确认操作生效。启动后保持模拟，下一次满足条件时核对 `checks` 显示“新基线”，完整观察期重新计算。此状态仅允许原规则 ID 重新观察。所有档案的重播过滤仍生效，其他规则或另一份已删除档案对同资源的保护仍在。如需撤销，在停机备份后按同样的日期、ID 和摘要将该行从 `reobserve` 改回 `kept`。
 
 ## 备份、恢复与回滚
 
@@ -141,7 +166,7 @@ PY
 
 ## 隔离验证与打包
 
-在 Life Tools 根目录运行，需 Bash、Git、uv 和 Python 3.14 环境。命令使用 [4.0.2 固定源码](https://github.com/EstrellaXD/Auto_Bangumi/tree/84f93f64598d630c09f6fd705c79584fb9deb96d)的锁定依赖、官方 `ab-plugin` 和临时数据库。测试使用构造样本、进程内 HTTP 和下载器替身，覆盖 SDK 表单、真实宿主加载、鉴权、删除、重启过滤及异常。与 Go 安装和 Release 流程独立。
+在 Life Tools 根目录运行，需 Bash、Git、uv 和 Python 3.14 环境。命令使用 [4.0.2 固定源码](https://github.com/EstrellaXD/Auto_Bangumi/tree/84f93f64598d630c09f6fd705c79584fb9deb96d)的锁定依赖、官方 `ab-plugin` 和临时数据库。测试使用构造样本、进程内 HTTP 和真实 qB 适配器的模拟 HTTP 传输，覆盖 SDK 表单、真实宿主加载、鉴权、删除、重启过滤及异常。与 Go 安装和 Release 流程独立。
 
 ```bash
 (

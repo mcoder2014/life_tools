@@ -85,11 +85,22 @@ async def isolated(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(
     "scenario",
-    ["success", "conflict-page", "late-hash", "late-directory", "late-conflict"],
+    [
+        "success",
+        "conflict-page",
+        "late-hash",
+        "late-directory",
+        "late-conflict",
+        "qb-503",
+        "empty-trusted",
+    ],
 )
 async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario):
-    from module.api import downloader, program, v1
+    from module.api import program, v1
+    from module.checker import Checker
     from module.database import Database
+    from module.downloader.client.qb_downloader import QbDownloader
+    from module.downloader.download_client import _reset_client_cache
     from module.manager.torrent import TorrentManager
     from module.models import Bangumi, Config, RenameOperation, RSSItem, Torrent
     from module.plugin import PluginManager, host
@@ -99,16 +110,16 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     now = datetime(2025, 1, 1, 4, tzinfo=UTC)
     url = "https://example.invalid/Download/" + "a" * 40 + ".torrent"
     source = "https://example.invalid/aggregate"
-    fields = dict(
-        official_title="Example Show",
-        title_raw="Example Show",
-        season=1,
-        group_name="Demo",
-        rss_link=f", {source}, ",
-        filter="",
-        save_path="/example/Season 1",
-        archived=True,
-    )
+    fields = {
+        "official_title": "Example Show",
+        "title_raw": "Example Show",
+        "season": 1,
+        "group_name": "Demo",
+        "rss_link": f", {source}, ",
+        "filter": "",
+        "save_path": "/example/Season 1",
+        "archived": True,
+    }
     async with Database() as db:
         user = await db.user.create_user("example", secrets.token_hex(16))
         _, raw = await db.auth.create_api_token(user.id, name="test", scope="api")
@@ -154,17 +165,33 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     media = Path("media-sentinel")
     media.write_text("unchanged")
     # 唯一的下载器边界使用替身，模拟旧任务已移除、另有无关下载在运行。
-    busy = dict(
-        hash="b" * 40,
-        name="Other",
-        tags="ab:5",
-        save_path="/other",
-        downloader_id="default",
-        progress=0.25,
-        state="downloading",
-    )
+    busy = {
+        "hash": "b" * 40,
+        "name": "Other",
+        "tags": "ab:5",
+        "save_path": "/other",
+        "downloader_id": "default",
+        "progress": 0.25,
+        "state": "downloading",
+    }
     listed = [busy]
-    monkeypatch.setattr(downloader, "list_torrents", AsyncMock(return_value=listed))
+    # 仅替换 qB 的 HTTP 传输，保留真实登录、可达性检查、任务适配器和 REST。
+    _reset_client_cache()
+    fail_list = False
+    if scenario == "empty-trusted":
+        listed.clear()
+
+    def qb_response(request):
+        if request.url.path.endswith("/auth/login"):
+            return httpx2.Response(200, text="Ok.")
+        assert request.url.path.endswith("/torrents/info")
+        assert request.url.params["category"] == "Bangumi"
+        if fail_list:
+            return httpx2.Response(503, json={})
+        return httpx2.Response(200, json=listed)
+
+    qb = httpx2.AsyncClient(transport=httpx2.MockTransport(qb_response))
+    monkeypatch.setattr(QbDownloader, "_new_client", lambda self: qb)
 
     async def conflicts(count):
         async with Database() as db:
@@ -209,14 +236,16 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     monkeypatch.setattr(program, "VERSION", "4.0.2")
     app = FastAPI()
     app.state.ctx = SimpleNamespace(
-        is_running=True, first_run=False, check_downloader=AsyncMock(return_value=True)
+        is_running=True, first_run=False, check_downloader=Checker.check_downloader
     )
     app.include_router(v1, prefix="/api")
     pid = "ab-rule-cleanup"
     conf = Config()
     conf.plugins.allow_unsigned = True
     conf.plugins.enabled[pid] = True
-    conf.plugins.options[pid] = dict(api_token=raw, days=1, delete_enabled=True)
+    conf.plugins.options[pid] = {"api_token": raw, "days": 1, "delete_enabled": True}
+    if scenario == "empty-trusted":
+        conf.plugins.options[pid]["trust_empty_downloads"] = True
     loader = partial(
         discover,
         local_root=Path("local"),
@@ -249,6 +278,14 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
         code = sys.modules["ab_plugin_ab_rule_cleanup.cleanup"]
         for day in range(3):
             current = now + timedelta(days=day)
+            if day == 2 and scenario == "qb-503":
+                fail_list = True
+                async with client(
+                    base_url="http://test", headers={"Authorization": f"Bearer {raw}"}
+                ) as http:
+                    assert (await http.get("/api/v1/check/downloader")).json() is True
+                    response = await http.get("/api/v1/downloader/torrents")
+                    assert response.status_code == 200 and response.json() == []
             if day == 2 and scenario == "conflict-page":
                 await conflicts(101)
                 async with client(
@@ -274,8 +311,9 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
             results = db.execute(
                 "SELECT status,reason FROM runs ORDER BY day"
             ).fetchall()
-            if scenario == "conflict-page":
-                assert results[-1][0] == "failed" and "100" in results[-1][1]
+            if scenario in {"conflict-page", "qb-503"}:
+                problem = "100" if scenario == "conflict-page" else "空列表"
+                assert results[-1][0] == "failed" and problem in results[-1][1]
                 assert db.execute("SELECT count(*) FROM archives").fetchone() == (0,)
                 async with Database() as ab:
                     assert await ab.bangumi.search_id(3)
@@ -334,3 +372,5 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     finally:
         host.set_runner(None)
         await manager.stop()
+        _reset_client_cache()
+        await qb.aclose()

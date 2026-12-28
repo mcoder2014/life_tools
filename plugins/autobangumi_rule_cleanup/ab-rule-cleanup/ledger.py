@@ -134,10 +134,10 @@ class Ledger:
             self.db.executemany("INSERT INTO checks VALUES(?,?,?,?,?)", rows)
 
     def load_archives(self):
-        keys, damaged = set(), False
+        keys, damaged = {}, False
         # 重启后也要保留结果不明的删除所对应的保护，不能等到下次定时扫描才载入。
-        for rid, payload, checksum in self.db.execute(
-            "SELECT rid,payload,sha256 FROM archives"
+        for rid, state, payload, checksum in self.db.execute(
+            "SELECT rid,state,payload,sha256 FROM archives"
         ):
             # 单份损坏时禁止继续删除，同时保住其它可验证档案的过滤能力。
             if not isinstance(payload, str) or digest(payload) != checksum:
@@ -147,8 +147,12 @@ class Ledger:
             if rid != evidence["rule"]["id"] or not evidence["torrents"]:
                 damaged = True
                 continue
+            # 所有键都用于拦截重播。值仅决定可重新观察的规则 ID，None 表示持续保护。
+            # 同一键还受另一份档案保护时，单条 reobserve 不能解除其它保护。
+            owner = rid if state == "reobserve" else None
             for t in evidence["torrents"]:
-                keys.update(replay_keys(t))
+                for key in replay_keys(t):
+                    keys[key] = owner if keys.get(key, owner) == owner else None
         return keys, damaged
 
     def unresolved(self):

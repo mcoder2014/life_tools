@@ -29,6 +29,11 @@ class Options(BaseModel):
     protected_ids: list[Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]] = Field(
         default=[], title="白名单", description="逐个输入规则数字 ID，按回车确认。"
     )
+    trust_empty_downloads: bool = Field(
+        False,
+        title="信任全局空任务列表（有误删风险）",
+        description="默认中断观察。仅在可靠直连并确认 qB 故障不会被转换为空列表时开启。",
+    )
     delete_enabled: bool = Field(
         False,
         title="启用真删除",
@@ -69,7 +74,7 @@ class RuleCleanup(Plugin[Options]):
     @hook(points.TORRENT_FILTER, priority=10)
     def accept(self, torrent, release, bangumi):
         # 不看规则 ID、标题或集号，旧 URL 经聚合源重新匹配到别的规则也生效。
-        if replay_keys({"url": torrent.url}) & self.blocked:
+        if any(k in self.blocked for k in replay_keys({"url": torrent.url})):
             return Verdict.reject("已清理规则曾接收的资源")
         if positive(bangumi.id):
             try:
@@ -130,7 +135,7 @@ class RuleCleanup(Plugin[Options]):
         day = now.date().isoformat()
         timestamp = int(now.timestamp())
         previous = self.ledger.previous(now)
-        snapshot = await Snapshot.read(client)
+        snapshot = await Snapshot.read(client, self.config.trust_empty_downloads)
         # 在获取快照之后判断源的新鲜度，允许读取期间完成的正常 RSS 刷新。
         observed_at = local_now()
         checks, candidates = [], []
@@ -174,7 +179,7 @@ class RuleCleanup(Plugin[Options]):
         if self.ledger.load_archives() != (self.blocked, False):
             raise Stop("历史档案变化")
         try:
-            latest = await Snapshot.read(client)
+            latest = await Snapshot.read(client, self.config.trust_empty_downloads)
             if rid not in latest.rules:
                 raise Stop("复查时规则已消失")
             rule = latest.rules[rid]
@@ -193,7 +198,7 @@ class RuleCleanup(Plugin[Options]):
             raise Stop("插件状态变化")
         # 最后一次读到发起请求之间不再 await；REST 没有条件删除，仍存在竞态窗口。
         keys = self.ledger.backup(day, evidence, since, now)
-        self.blocked.update(keys)
+        self.blocked.update(dict.fromkeys(keys))
         result = await request(client, f"bangumi/delete/{rid}?file=false", delete=True)
         if (
             not isinstance(result, dict)
@@ -203,7 +208,7 @@ class RuleCleanup(Plugin[Options]):
             raise Stop("删除响应异常")
         if await history(client, rid):
             raise Stop("删除后种子记录仍在")
-        after = await Snapshot.read(client)
+        after = await Snapshot.read(client, self.config.trust_empty_downloads)
         if rid in after.rules or not (
             latest.rules.keys() - {rid} <= after.rules.keys()
         ):
@@ -213,7 +218,7 @@ class RuleCleanup(Plugin[Options]):
         # 复用删除前的全部保护。此时原 URL 已进入 blocked，复核时只检查实际活动。
         try:
             feed = after.rule_source(rule, self.config.protected_ids, local_now())
-            verified = after.evidence(rule, feed, rows, set())
+            verified = after.evidence(rule, feed, rows, {})
         except Protect as e:
             raise Stop(f"删除后待核对 {rid}，{e}") from None
         if verified != evidence or not latest.downloads <= after.downloads:
