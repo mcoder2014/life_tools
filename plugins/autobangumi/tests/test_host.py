@@ -26,7 +26,7 @@ from sqlmodel import SQLModel
 def check_restore_example(path):
     # 逐字运行说明书中的离线恢复步骤，源库只读，输出须同时保留未清理的规则。
     guide = (
-        Path(__file__).resolve().parents[3] / "docs/plugins/autobangumi_rule_cleanup.md"
+        Path(__file__).resolve().parents[3] / "docs/plugins/autobangumi/rule-cleanup.md"
     )
     snippet = (
         guide.read_text()

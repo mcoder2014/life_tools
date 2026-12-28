@@ -4,7 +4,7 @@
 
 ## 安装
 
-使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.2.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
+使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.2.zip`，或按[隔离验证与打包](#隔离验证与打包)自行生成。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
 
 1. 停止 AB，完整备份同一时点的 `config/` 和 `data/`，包含 SQLite 伴随文件。将两份备份放在仅管理员可读的位置，先在隔离副本演练恢复。不要让副本连接真实 RSS、下载器或媒体。
 2. 在含有 AB 持久化 `config/` 的目录执行以下命令。首次安装应创建新目录。容器部署时使用映射到容器内 `/app/config` 的宿主目录。确认 AB 运行用户能读插件、能写 `config/plugin-data/`。
@@ -37,7 +37,7 @@
 | 信任全局空任务列表（有误删风险） | 关 | 单独确认后允许在整个 `Bangumi` 分类没有任务时累计观察期。此项不启用真删 |
 | 启用真删除 | 关 | 仅打开时允许 DELETE。关闭后保留以往真删档案的去重保护 |
 
-调度器每 30 秒检查一次，只在设定分钟内运行。重启、重复调度或修改时间不会在同一当地日期再次执行，错过不补跑。当日失败也不重试。示例：在隔离实例保持模拟，把时间设为几分钟后。首次正常检查只建基线。若每天正好间隔 24 小时，第 180 天仍在观察，第 181 天才是候选。先看几轮记录，再决定是否打开真删。模拟期的有效证据会沿用，降低天数可能让已有候选在下次检查直接进入删除流程。
+调度器每 30 秒检查一次，只在设定分钟内运行。重启、重复调度或修改时间不会在同一本地日期再次执行，错过不补跑。当日失败也不重试。示例：在隔离实例保持模拟，把时间设为几分钟后。首次正常检查只为符合条件的规则建立基线。以基线日为第 0 天，使用默认阈值且每天正好间隔 24 小时时，第 180 天仍在观察，第 181 天才成为候选。保持模拟时始终不会删除规则。先看几轮记录，再决定是否打开真删。模拟期的有效证据会沿用，降低天数可能让已有候选在下次检查直接进入删除流程。
 
 使用单进程 AB 和支持文件锁的本地持久化目录。插件加载时持有排他锁，重复实例不调度。正常重载可延续观察。进程异常退出、活动计数写入失败或无法正常保存结束标记时，下次加载会让旧观察失效。修好存储后重载插件并重新观察，已归档的资源仍受去重保护。
 
@@ -65,7 +65,7 @@
 
 ### 真删和重播
 
-每天从观察最久的候选中取一条，同期按 ID 从小到大。重读规则、来源、任务、整理冲突和种子历史，最后单独再取一次目标规则以识别中途编辑或 ID 复用。验证不变后持久化整份规则、来源和种子行。用独立连接回读并核对去重键，激活过滤后才调用 `DELETE /api/v1/bangumi/delete/{id}?file=false`。插件不调用媒体、下载器或 RSS 写接口。4.0.2 会连带清掉该规则的 AB 种子行，可能停用孤立单番源，所以插件只处理聚合源。
+每天从观察最久的候选中取一条，同期按 ID 从小到大。重读规则、来源、任务、整理冲突和种子历史，最后单独再取一次目标规则以识别中途编辑或 ID 复用。验证不变后保存整份规则、来源配置（排除轮询时间 `last_checked_at`）和全部关联种子行。用独立连接回读并核对去重键，激活过滤后才调用 `DELETE /api/v1/bangumi/delete/{id}?file=false`。插件不调用媒体、下载器或 RSS 写接口。4.0.2 会连带清掉该规则的 AB 种子行，可能停用孤立单番源，所以插件只处理聚合源。
 
 删除后再查目标是否消失、种子是否清空、其它规则 ID、共享源及下载器任务标识是否保留。只使用下载器返回的任务集合证明任务仍在，同哈希的整理冲突仅用于保护规则。用删除前留存的规则和种子对照最新快照，再检查一次无标签任务的哈希、名称和目录、迟到的整理冲突及重建规则。发现变化时保留 pending，暂停后续真删。REST 不支持附加版本条件的原子删除，最后一次读取和删除之间仍有竞态，宿主内部也分步提交。复查能报告可见的异常，无法阻止已提交的删除或还原窗口内已被清掉的新行。建议选订阅和人工维护的低峰期。
 
@@ -85,7 +85,7 @@ SELECT day,rid,state,sha256 FROM archives ORDER BY day DESC LIMIT 10;
 SQL
 ```
 
-- `ok` 表示检查完成且没有删除，`deleted` 表示复查通过。`failed` 看 reason。中断可能留下 `scanning` 或 `pending`。API 未授权时检查令牌和端口，存储失败时检查权限、容量和完整性。插件只记录固定原因与 ID，宿主自身日志可能包含标题。
+- `ok` 表示检查完成且没有删除，`deleted` 表示复查通过。`failed` 看 reason。中断可能留下 `scanning` 或 `pending`。API 未授权时检查令牌和端口，存储失败时检查权限、容量和完整性。插件日志只输出状态、计数、固定原因和 ID。插件私有库里的档案包含路径和链接，宿主自身日志可能包含标题。
 - **只要有 pending 档案就暂停真删。** 先关闭真删。对照规则 ID、规则内容、逐条种子、共享源和下载任务核实实际状态。超时不能证明未删除。若种子已删而规则尚在、ID 已复用或无法核实，保持暂停，按下节恢复。不要盲目重发 DELETE。
 - 确认目标和种子均已消失、其余数据完好后，可在停机且另有备份时将那一条 `pending` 标为 `deleted`。确认完全未删除时可标为 `kept`。两者都保留去重记录，原始 `runs` 不被改写。例如替换下列日期和 ID，确认恰好一行受影响后再启动。损坏档案需从可信副本恢复。
 
@@ -178,22 +178,6 @@ PY
 
 ## 隔离验证与打包
 
-在 Life Tools 根目录运行，需 Bash、Git、uv 和 Python 3.14 环境。命令使用 [4.0.2 固定源码](https://github.com/EstrellaXD/Auto_Bangumi/tree/84f93f64598d630c09f6fd705c79584fb9deb96d)的锁定依赖、官方 `ab-plugin` 和临时数据库。测试使用构造样本、进程内 HTTP 和真实 qB 适配器的模拟 HTTP 传输，覆盖 SDK 表单、真实宿主加载、鉴权、删除、重启过滤及异常。与 Go 安装和 Release 流程独立。
+[统一打包步骤](../../../plugins/autobangumi/README.md#verify)使用 [插件源码](../../../plugins/autobangumi/ab-rule-cleanup/) 生成 `plugins/autobangumi/dist/ab-rule-cleanup-0.1.2.zip`。测试会在临时库中执行本手册的单条恢复示例。
 
-```bash
-(
-  set -eu
-  temp="$(mktemp -d)"
-  trap 'rm -rf -- "$temp"' EXIT
-  export UV_CACHE_DIR="$temp/uv-cache" TMPDIR="$temp"
-  git clone --depth 1 --branch 4.0.2 https://github.com/EstrellaXD/Auto_Bangumi.git "$temp/ab"
-  test "$(git -C "$temp/ab" rev-parse HEAD)" = 84f93f64598d630c09f6fd705c79584fb9deb96d
-  backend="$temp/ab/backend"
-  uv sync --directory "$backend" --frozen --python 3.14
-  export PATH="$backend/.venv/bin:$PATH" PYTHONPATH="$backend/src"
-  plugins/autobangumi_rule_cleanup/verify.sh
-  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.2.zip
-)
-```
-
-参考[插件开发指南](https://www.autobangumi.org/dev/plugins)、[REST API](https://www.autobangumi.org/api/)与[设计及验收口径](../specs/2026-12-28-autobangumi-rule-cleanup-design.md)。
+参考[插件开发指南](https://www.autobangumi.org/dev/plugins)、[REST API](https://www.autobangumi.org/api/)与[设计及验收口径](../../specs/2026-12-28-autobangumi-rule-cleanup-design.md)。

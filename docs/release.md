@@ -170,11 +170,14 @@ Go 测试 workflow 会运行：
 go test ./...
 ```
 
-Python 测试提示 workflow 会运行：
+Python 测试提示工作流在相关路径变更时运行以下检查。
 
 ```bash
+python3 -m unittest discover -s skills/qieman-sync/scripts
 python3 -m unittest cli/video_subtitle/video_subtitle_test.py
 ```
+
+[AutoBangumi 插件验证](../plugins/autobangumi/README.md#verify)在同一工作流的独立任务中使用 4.0.2 宿主和 SDK。测试通过后上传以插件 ID 命名的安装包产物。下载时请检查该任务的实际日志和产物，工作流总状态允许测试失败。ZIP 不加入 tag 的 Release 资产。
 
 Alfred Workflow macOS CI 会运行：
 
