@@ -135,9 +135,10 @@ class RuleCleanup(Plugin[Options]):
         checks, candidates = [], []
         for rid in sorted(snapshot.rules):
             try:
-                feed = snapshot.rule_source(rid, self.config.protected_ids, now)
+                rule = snapshot.rules[rid]
+                feed = snapshot.rule_source(rule, self.config.protected_ids, now)
                 rows = await history(client, rid)
-                evidence = snapshot.evidence(rid, feed, rows, self.blocked)
+                evidence = snapshot.evidence(rule, feed, rows, self.blocked)
             except Protect as e:
                 checks.append((day, rid, None, None, str(e)))
                 continue
@@ -167,24 +168,26 @@ class RuleCleanup(Plugin[Options]):
             raise Stop("上次删除结果待核对")
         # 固定每天至多一条，优先观察最久者。任一步异常均不会继续尝试下一条。
         since, rid, signature = min(candidates)
+        if self.ledger.load_archives() != (self.blocked, False):
+            raise Stop("历史档案变化")
         try:
             latest = await Snapshot.read(client)
             if rid not in latest.rules:
                 raise Stop("复查时规则已消失")
-            feed = latest.rule_source(rid, self.config.protected_ids, now)
+            rule = latest.rules[rid]
+            feed = latest.rule_source(rule, self.config.protected_ids, local_now())
             rows = await history(client, rid)
-            evidence = latest.evidence(rid, feed, rows, self.blocked)
+            evidence = latest.evidence(rule, feed, rows, self.blocked)
         except Protect as e:
             raise Stop(f"复查保护 {rid}，{e}") from None
+        # 列表读取后还有下载器、冲突、种子等请求。再读单条规则，检测期间编辑或 ID 复用。
+        if await request(client, f"bangumi/get/{rid}") != rule:
+            raise Stop(f"临删前规则变化 {rid}")
         generation = self.ledger.generation(rid)
         if signature != digest(encode([evidence, generation])):
             raise Stop(f"复查时证据变化 {rid}")
-        if (
-            self.stopped
-            or self.unsafe
-            or self.ledger.load_archives() != (self.blocked, False)
-        ):
-            raise Stop("插件状态或历史档案变化")
+        if self.stopped or self.unsafe:
+            raise Stop("插件状态变化")
         # 最后一次读到发起请求之间不再 await；REST 没有条件删除，仍存在竞态窗口。
         keys = self.ledger.backup(day, evidence, since, now)
         self.blocked.update(keys)
@@ -195,23 +198,22 @@ class RuleCleanup(Plugin[Options]):
             or result.get("status", True) is not True
         ):
             raise Stop("删除响应异常")
+        if await history(client, rid):
+            raise Stop("删除后种子记录仍在")
         after = await Snapshot.read(client)
-        if rid in after.rules or await history(client, rid):
-            raise Stop("删除后规则或种子记录仍在")
-        if self.ledger.generation(rid) != generation or rid in after.busy_ids:
-            raise Stop("删除期间出现新任务，请核对档案")
-        if not self.retained(evidence, latest, after):
+        if rid in after.rules or not (
+            latest.rules.keys() - {rid} <= after.rules.keys()
+        ):
+            raise Stop("删除后规则列表发生意外变化")
+        if self.ledger.generation(rid) != generation or self.unsafe:
+            raise Stop("删除期间出现新匹配或活动记录失败")
+        # 复用删除前的全部保护。此时原 URL 已进入 blocked，复核时只检查实际活动。
+        try:
+            feed = after.rule_source(rule, self.config.protected_ids, local_now())
+            verified = after.evidence(rule, feed, rows, set())
+        except Protect as e:
+            raise Stop(f"删除后待核对 {rid}，{e}") from None
+        if verified != evidence or not latest.task_hashes <= after.task_hashes:
             raise Stop("删除后订阅或下载任务发生变化")
         self.ledger.confirmed(day)
         self.ctx.log.info("已核实删除规则 %d，保留 %d 个去重标识", rid, len(keys))
-
-    @staticmethod
-    def retained(evidence, before, after):
-        rss = evidence["rss"]
-        feed = after.feeds.get(rss["id"], {})
-        if any(feed.get(k) != rss[k] for k in ("url", "aggregate", "enabled")):
-            return False
-        return (
-            before.task_hashes <= after.task_hashes
-            and before.rules.keys() - {evidence["rule"]["id"]} <= after.rules.keys()
-        )

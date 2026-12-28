@@ -32,6 +32,10 @@ def nonempty(value):
     return isinstance(value, str) and value.strip() != ""
 
 
+def valid_hash(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-fA-F]{40}", value)
+
+
 def resource(url: str) -> str | None:
     """磁力链取唯一 BTIH；40 位文件名仅作下载器关联线索，不当作实际 BTIH。"""
     try:
@@ -42,7 +46,7 @@ def resource(url: str) -> str | None:
                 value = xt[0][9:]
                 if re.fullmatch("[a-zA-Z2-7]{32}", value):
                     return base64.b32decode(value.upper()).hex()
-                if re.fullmatch("[a-fA-F0-9]{40}", value):
+                if valid_hash(value):
                     return value.lower()
         elif parts.scheme in ("https", "http") and parts.hostname:
             match = re.fullmatch(
@@ -196,7 +200,7 @@ class Snapshot:
             name = normal(task.get("name"))
             if (
                 task.get("downloader_id") != instance
-                or not re.fullmatch("[0-9a-f]{40}", h)
+                or not valid_hash(h)
                 or h in self.task_hashes
                 or not path
                 or not name
@@ -209,9 +213,26 @@ class Snapshot:
             self.busy_ids.update(
                 int(i) for i in re.findall(r"\bab:([0-9]+)\b", task["tags"])
             )
+        # list_conflicts(limit=100) 只返回最新一页，无 total，也没有翻页参数。
+        # 满页时不能排除更早的冲突恰好指向候选，整轮停止。
+        if len(conflicts) >= 100:
+            raise Stop("整理冲突列表达到 100 条上限，无法排除遗漏")
         for conflict in conflicts.values():
             path = folder(conflict.get("save_path"))
-            if not path:
+            if (
+                not path
+                or conflict.get("state") != "conflict"
+                or not valid_hash(conflict.get("new_task_id"))
+                or ("bangumi_id" not in conflict or "old_task_id" not in conflict)
+                or (
+                    conflict["bangumi_id"] is not None
+                    and not positive(conflict["bangumi_id"])
+                )
+                or (
+                    conflict["old_task_id"] is not None
+                    and not valid_hash(conflict["old_task_id"])
+                )
+            ):
                 raise Stop("整理冲突信息不完整")
             self.busy_paths.add(path)
             self.busy_ids.add(conflict.get("bangumi_id"))
@@ -219,8 +240,9 @@ class Snapshot:
                 if conflict.get(key):
                     self.task_hashes.add(conflict[key].lower())
 
-    def rule_source(self, rid, protected, now):
-        rule, path, names = self.rules[rid], self.paths[rid], self.names[rid]
+    def rule_source(self, rule, protected, now):
+        # 删除后仍可用原始规则对照新快照检查无标签任务、重建规则和迟到的冲突。
+        rid, path, names = rule["id"], folder(rule.get("save_path")), titles(rule)
         require(str(rid) not in protected, "白名单")
         require(
             rule.get("deleted") is False and rule.get("episode_type") == "episode",
@@ -263,7 +285,8 @@ class Snapshot:
         )
         return feed
 
-    def evidence(self, rid, feed, rows, blocked):
+    def evidence(self, rule, feed, rows, blocked):
+        rid = rule["id"]
         require(rows, "无关联历史")
         seen = set()
         for row in rows:
@@ -286,7 +309,7 @@ class Snapshot:
                 h
                 and h not in seen
                 and nonempty(row.get("name"))
-                and (not qb or re.fullmatch("[0-9a-f]{40}", qb))
+                and (not qb or valid_hash(qb))
                 and not (qb and url.lower().startswith("magnet:") and h != qb),
                 "资源标识不明或冲突",
             )
@@ -299,7 +322,7 @@ class Snapshot:
             require(not (replay_keys(row) & blocked), "曾清理的资源重新关联")
             seen.add(h)
         return {
-            "rule": self.rules[rid],
+            "rule": rule,
             "rss": {k: v for k, v in feed.items() if k != "last_checked_at"},
             "torrents": rows,
         }

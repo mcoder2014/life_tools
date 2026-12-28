@@ -83,11 +83,15 @@ async def isolated(tmp_path, monkeypatch):
     await engine.dispose()
 
 
-async def test_installed_package_and_real_delete(isolated, monkeypatch):
+@pytest.mark.parametrize(
+    "scenario",
+    ["success", "conflict-page", "late-hash", "late-directory", "late-conflict"],
+)
+async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario):
     from module.api import downloader, program, v1
     from module.database import Database
     from module.manager.torrent import TorrentManager
-    from module.models import Bangumi, Config, RSSItem, Torrent
+    from module.models import Bangumi, Config, RenameOperation, RSSItem, Torrent
     from module.plugin import PluginManager, host
     from module.plugin.loader import discover
     from module.rss.engine import RSSEngine
@@ -159,7 +163,46 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch):
         progress=0.25,
         state="downloading",
     )
-    monkeypatch.setattr(downloader, "list_torrents", AsyncMock(return_value=[busy]))
+    listed = [busy]
+    monkeypatch.setattr(downloader, "list_torrents", AsyncMock(return_value=listed))
+
+    async def conflicts(count):
+        async with Database() as db:
+            for i in range(count):
+                db.add(
+                    RenameOperation(
+                        state="conflict",
+                        downloader_type="qbittorrent",
+                        bangumi_id=3 if i == 0 else 5,
+                        new_task_id=f"{i + 1:040x}",
+                        save_path=fields["save_path"] if i == 0 else "/other",
+                        source_path=f"example-{i}.mkv",
+                        target_path=f"target-{i}.mkv",
+                        updated_at=now + timedelta(seconds=i),
+                    )
+                )
+            await db.commit()
+
+    delete = TorrentManager.delete_rule
+
+    async def raced(manager, rid, file=False):
+        if scenario.startswith("late-"):
+            # 客户端已通过所有预检。插入没有 ab:<id> 的新任务或整理冲突。
+            if scenario == "late-conflict":
+                await conflicts(1)
+            else:
+                same_hash = scenario == "late-hash"
+                listed.append(
+                    dict(
+                        busy,
+                        tags="",
+                        hash=("a" if same_hash else "c") * 40,
+                        save_path="/other" if same_hash else fields["save_path"],
+                    )
+                )
+        return await delete(manager, rid, file)
+
+    monkeypatch.setattr(TorrentManager, "delete_rule", raced)
     remove_tasks = AsyncMock(side_effect=AssertionError("downloader mutation"))
     monkeypatch.setattr(TorrentManager, "delete_torrents", remove_tasks)
     # 发行镜像由构建流程写版本号。源码树的默认值是 DEV_VERSION。
@@ -206,6 +249,17 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch):
         code = sys.modules["ab_plugin_ab_rule_cleanup.cleanup"]
         for day in range(3):
             current = now + timedelta(days=day)
+            if day == 2 and scenario == "conflict-page":
+                await conflicts(101)
+                async with client(
+                    base_url="http://test", headers={"Authorization": f"Bearer {raw}"}
+                ) as http:
+                    page = (
+                        await http.get("/api/v1/downloader/rename-conflicts")
+                    ).json()
+                    assert len(page) == 100 and all(
+                        row["bangumi_id"] != 3 for row in page
+                    )
             async with Database() as db:
                 feed = await db.rss.search_id(8)
                 feed.last_checked_at = current.isoformat()
@@ -220,6 +274,21 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch):
             results = db.execute(
                 "SELECT status,reason FROM runs ORDER BY day"
             ).fetchall()
+            if scenario == "conflict-page":
+                assert results[-1][0] == "failed" and "100" in results[-1][1]
+                assert db.execute("SELECT count(*) FROM archives").fetchone() == (0,)
+                async with Database() as ab:
+                    assert await ab.bangumi.search_id(3)
+                    assert len(await ab.torrent.search_by_bangumi_id(3)) == 1
+                return
+            if scenario.startswith("late-"):
+                assert results[-1][0] == "failed" and "删除后待核对" in results[-1][1]
+                assert db.execute("SELECT state FROM archives").fetchone() == (
+                    "pending",
+                )
+                async with Database() as ab:
+                    assert await ab.bangumi.search_id(3) is None
+                return
             assert results == [("ok", None), ("ok", None), ("deleted", None)], (
                 db.execute("SELECT reason FROM checks").fetchall()
             )

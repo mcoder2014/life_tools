@@ -100,7 +100,9 @@ class Backend:
                 200, json={"msg_en": "Delete rule for demo.", "msg_zh": "删除成功"}
             )
         assert req.method == "GET"
-        if path.startswith("bangumi/") and path.endswith("/torrents"):
+        if path.startswith("bangumi/get/") and path != "bangumi/get/all":
+            data = next(r for r in self.rules if r["id"] == int(path.split("/")[-1]))
+        elif path.startswith("bangumi/") and path.endswith("/torrents"):
             data = self.rows.get(int(path.split("/")[1]), [])
         else:
             data = {
@@ -331,7 +333,16 @@ async def test_protect(ab, case):
 
             ab.inject = change
         case "conflict":
-            ab.conflicts = [dict(id=8, save_path=r["save_path"])]
+            ab.conflicts = [
+                dict(
+                    id=8,
+                    save_path=r["save_path"],
+                    state="conflict",
+                    new_task_id="e" * 40,
+                    old_task_id=None,
+                    bangumi_id=None,
+                )
+            ]
         case "tag":
             ab.tasks = [task(tags="extra, ab:1")]
         case "hash":
@@ -650,3 +661,45 @@ async def test_activity_during_delete_requires_manual_check(ab):
     ab.inject = change
     await ab.tick(2)
     assert ab.obj.ledger.unresolved() and len(ab.deletes) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["full", "truncated-fields", "last-edit", "name", "old-hash", "alias", "late-full"],
+)
+async def test_final_recheck_and_late_activity(ab, case):
+    await ab.warm()
+    conflict = dict(
+        id=1,
+        save_path="/other",
+        state="conflict",
+        bangumi_id=None,
+        new_task_id="b" * 40,
+        old_task_id=None,
+    )
+    full = [dict(conflict, id=i + 1, new_task_id=f"{i + 800:040x}") for i in range(100)]
+    if case == "full":
+        ab.conflicts = full
+    if case == "truncated-fields":
+        ab.conflicts = [dict(conflict, new_task_id=None)]
+
+    def inject(path):
+        if path == "bangumi/get/1" and case == "last-edit":
+            ab.rules[0]["episode_offset"] = 5
+        if path.startswith("bangumi/delete"):
+            if case == "name":
+                ab.tasks.append(task(name=torrent(1)["name"]))
+            if case == "old-hash":
+                ab.conflicts = [dict(conflict, old_task_id=f"{1:040x}")]
+            if case == "alias":
+                ab.rules.append(dict(rule(7), title_aliases='["Test Series 1"]'))
+            if case == "late-full":
+                ab.conflicts = full
+
+    ab.inject = inject
+    await ab.tick(2)
+    assert ab.query("SELECT status FROM runs ORDER BY day DESC") == ("failed",)
+    if case in ("full", "truncated-fields", "last-edit"):
+        assert not ab.deletes
+    else:
+        assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
