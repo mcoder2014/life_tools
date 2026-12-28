@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only AutoBangumi incremental checks
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/.local/share/life_tools/ab_review/current
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStartSec=20min
+EnvironmentFile=%h/.config/life_tools/ab-review-monitor.conf
+UnsetEnvironment=DEEPSEEK_API_KEY DEEPSEEK_API_TOKEN
+ExecStart=/usr/bin/python3 -E -s -B -u -m cli.ab_review.monitor \
+    --database ${AB_DATABASE} --runtime %h/.local/state/life_tools/ab_review/monitor \
+    --notice-dir ${AB_NOTICE_DIR} --notice-gid ${AB_NOTICE_GID} \
+    --fetch-site ${AB_EPISODE_SITE} --daily-limit 120 --live

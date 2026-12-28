@@ -19,6 +19,7 @@
 - `cli/file_share/`：临时 HTTP 文件分享工具。
 - `cli/cq_ddns_client/`：独立 Cloudflare DDNS 客户端，兼容旧 `home_client` YAML，详见 `docs/cli/cq_ddns_client.md`。
 - `cli/codex_inspector/`：本机 Codex 历史会话、活跃度和记忆内容只读查看工具，当前是实验 CLI，不进默认安装清单。
+- `cli/ab_review/` 提供 AutoBangumi 只读核对命令和用户定时任务。离线测试用 `python3 -B -m unittest discover -s cli/ab_review/tests`。修改提醒格式时同时检查站内插件和 [部署手册](docs/cli/ab_review_deploy.md)。
 - `cli/video_subtitle/`：单视频自动生成中文字幕工具，详细说明见 `docs/cli/video_subtitle.md`。
 - `emby_plugins/video_subtitle/`：Emby Server 插件，后端调用 `video_subtitle` 生成字幕，详细说明见 `docs/plugins/emby_video_subtitle.md`。
 - `plugins/alfred_remote_upload/`：Alfred 5 Workflow，将剪贴板中的图片或 Finder 单文件上传到 SSH 主机，详细说明见 `docs/plugins/alfred_remote_upload.md`。
