@@ -1,0 +1,158 @@
+# AutoBangumi 规则清理插件
+
+适用于 **AutoBangumi 4.0.2、SDK 0.6.0、单个 qBittorrent 实例**。每天检查一次聚合订阅下的历史规则。默认模拟，只写插件私有记录。启用真删后每天至多清理一条。作用是减少旧别名干扰，不能保证阻止串番或规则重建。
+
+## 安装
+
+使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.0.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
+
+1. 停止 AB，完整备份同一时点的 `config/` 和 `data/`，包含 SQLite 伴随文件。将两份备份放在仅管理员可读的位置，先在隔离副本演练恢复。不要让副本连接真实 RSS、下载器或媒体。
+2. 在含有 AB 持久化 `config/` 的目录执行以下命令。首次安装应创建新目录。容器部署时使用映射到容器内 `/app/config` 的宿主目录。确认 AB 运行用户能读插件、能写 `config/plugin-data/`。
+
+```bash
+(
+  set -eu
+  test -d config
+  mkdir -p config/plugins/local
+  mkdir config/plugins/local/ab-rule-cleanup
+  unzip ab-rule-cleanup-0.1.0.zip -d config/plugins/local/ab-rule-cleanup
+)
+```
+
+3. 启动 AB，在设置中允许未签名插件，找到“长期无更新规则清理”。在“用户与访问控制”创建专用 `api` 权限令牌，填入插件表单，保持“启用真删除”关闭，保存并启用插件。确认插件状态为 active，AB 主程序已运行。使用 AB 进程内的本机监听端口，容器外的端口映射不参与。
+4. 令牌具有写权限。SDK 的密码框和读接口掩码不能加密磁盘配置。保护 `config/`、`data/`、备份与后台账号。排障时只分享脱敏的状态和计数。不要上传配置、原始档案、订阅链接或完整宿主日志。
+
+## 配置与运行
+
+| 表单字段 | 默认值 | 含义 |
+|---|---|---|
+| AB API 令牌 | 空 | 无有效令牌不扫描。仅向 `127.0.0.1` 发送 Bearer，禁用环境代理和重定向 |
+| AB 本机监听端口 | 7892 | 1 至 65535，直接访问 AB 的 HTTP 端口 |
+| 每天执行时间 | 04:00 | AB 进程本地时间，24 小时制 HH:MM，容器需核对时区 |
+| 连续未见新接收任务的天数 | 180 | 1 至 3650，累计秒数严格超过天数乘以 86400 才入选 |
+| 白名单 | 空 | 按规则数字 ID 添加标签，如逐个输入 `12`、`35` 并回车。保护该 ID，移除后重新观察 |
+| 启用真删除 | 关 | 仅打开时允许 DELETE。关闭后保留以往真删档案的去重保护 |
+
+调度器每 30 秒检查一次，只在设定分钟内运行。重启、重复调度或修改时间不会在同一当地日期再次执行，错过不补跑。当日失败也不重试。示例：在隔离实例保持模拟，把时间设为几分钟后。首次正常检查只建基线。若每天正好间隔 24 小时，第 180 天仍在观察，第 181 天才是候选。先看几轮记录，再决定是否打开真删。模拟期的有效证据会沿用，降低天数可能让已有候选在下次检查直接进入删除流程。
+
+### 接收任务的判断
+
+- `downloaded=true` 表示 AB 投递成功或下载器已有同一资源。按接收处理，无需证明文件下载完毕、整理完毕或精确完成时间。AB 无可靠最后接收时间，不能用建档日期、文件时间或当前没有 qB 任务回填历史。
+- 历史种子必须非空且全部有接收证据。已移除 qB 任务、`qb_hash` 为空的老记录可入选。规则的 RSS 链接按逗号拆开、去空段、去重，必须精确对应一个启用、健康且最近 12 小时内检查过的聚合源。允许旧行缺失 `rss_id`，显式冲突则保护。缺失下载器标识只按唯一的 `default` 实例处理。
+- 连续成功的每日检查比较整条规则、来源配置、全部关联种子和新匹配计数。新投递、行变化、过滤钩子看到未拦截的匹配都会重新计时。后者有意包括可能投递失败的匹配。漏日、失败、保护、间隔超出 20 至 28 小时均打断观察。两次扫描间发生且未经过钩子、也未留下记录的活动无法检测。
+- 下载器必须通过实时连通检查和任务列表查询。检查 AB 可见的 `Bangumi` 分类，按标签、哈希、标题、种子名、同目录或上下级目录判断关联。仍有关联时，即使仅做种也保护。还保护下载器整理冲突、同名或同别名、共享路径、待复核、非正片、禁用、独立源、混合源、资源标识不明确等规则。归档规则仍可能匹配，可以入选。跨分类、外部下载器、目录映射别名或未记录的手工任务无法通过本接口完整识别，有这些情况时加入白名单或保持模拟。
+
+### 真删和重播
+
+每天从观察最久的候选中取一条，同期按 ID 从小到大。重读规则、来源、任务、整理冲突和种子历史，验证不变后持久化整份规则、来源和种子行。用独立连接回读并核对去重键，激活过滤后才调用 `DELETE /api/v1/bangumi/delete/{id}?file=false`。插件不调用媒体、下载器或 RSS 写接口。4.0.2 会连带清掉该规则的 AB 种子行，可能停用孤立单番源，所以插件只处理聚合源。
+
+删除后再查目标是否消失、种子是否清空、其它规则 ID、共享源及下载器任务标识是否保留。REST 不支持条件删除，最后一次读取和删除之间仍有竞态，宿主内部也分步提交。建议选订阅和人工维护的低峰期。
+
+`torrent.filter` 在匹配后执行。旧源可能先重建一条规则，重建不等于有新集。相同完整 URL 或可确认的磁力 BTIH 命中存档时拒绝投递，跨规则 ID 和重启生效。不会按标题、季集号、文件名或保存目录拦截新版和新集。仅接受带 40 位十六进制文件名的 `.torrent` 链接或唯一可解析的 BTIH 磁力链作为清理依据。文件名可辅助发现活动，不能证明实际 BTIH。HTTP 地址换域名或参数后可能漏拦，复用同一 URL 也可能挡住替换内容。宿主可能将被过滤条目记成孤儿。插件关闭、档案丢失、钩子异常放行、未走该钩子的下载入口均无法提供完整去重。
+
+## 核对和处置
+
+在持久化目录用 SQLite 只读查询。`since` 是本轮连续观察的起点。`runs` 是每天的结果，`checks` 是逐条判断，`archives` 保存私有档案。检查记录保留历史，没有自动清空操作。请监测可用空间。
+
+```bash
+db=config/plugin-data/ab-rule-cleanup/cleanup.sqlite3
+sqlite3 -readonly -header -column "$db" <<'SQL'
+SELECT day,mode,days,status,target,reason FROM runs ORDER BY day DESC LIMIT 10;
+SELECT rid,datetime(since,'unixepoch') AS since_utc,reason FROM checks
+ WHERE day=(SELECT max(day) FROM checks) ORDER BY rid;
+SELECT day,rid,state,sha256 FROM archives ORDER BY day DESC LIMIT 10;
+SQL
+```
+
+- `ok` 表示检查完成且没有删除，`deleted` 表示复查通过。`failed` 看 reason。中断可能留下 `scanning` 或 `pending`。API 未授权时检查令牌和端口，存储失败时检查权限、容量和完整性。插件只记录固定原因与 ID，宿主自身日志可能包含标题。
+- **只要有 pending 档案就暂停真删。** 先关闭真删。对照规则 ID、规则内容、逐条种子、共享源和下载任务核实实际状态。超时不能证明未删除。若种子已删而规则尚在、ID 已复用或无法核实，保持暂停，按下节恢复。不要盲目重发 DELETE。
+- 确认目标和种子均已消失、其余数据完好后，可在停机且另有备份时将那一条 `pending` 标为 `deleted`。确认完全未删除时可标为 `kept`。两者都保留去重记录，原始 `runs` 不被改写。例如替换下列日期和 ID，确认恰好一行受影响后再启动。损坏档案需从可信副本恢复。
+
+```bash
+sqlite3 "$db" "UPDATE archives SET state='deleted' WHERE day='2025-07-01' AND rid=12 AND state='pending'; SELECT changes();"
+```
+
+## 备份、恢复与回滚
+
+停机备份整个 `config/` 和 `data/`。插件的 `cleanup.sqlite3` 与宿主 `data/data.db` 独立，档案含真实订阅与路径，应视作敏感数据。保留删除后的档案副本及安装包。完整恢复时先停机留一份当前副本，在隔离环境成对还原旧目录，不要混用不同时点的 WAL、SHM 文件。先关闭真删并确认规则、种子历史、下载器和源，再恢复运行。整库回滚会回退快照之后的其它修改。
+
+只恢复一条已确认删除的规则时，可在**离线工作目录**放入当前停机副本 `data.db` 和 `cleanup.sqlite3`，替换日期运行以下示例。它只生成 `candidate.db`，不写原库。仅适用于同版标准表结构、ID 未复用、源未变且无同名规则或重复种子。出错时废弃候选库，禁止强制覆盖冲突行。成功后仍须在隔离环境核对规则、目录、偏移、种子总数和来源，验证通过后才考虑在停机状态下替换数据库，保留原库及其伴随文件的独立备份。已恢复的 ID 加入白名单。
+
+```bash
+DAY=2025-07-01 python3 - <<'PY'
+import hashlib, json, os, sqlite3
+from pathlib import Path
+
+os.umask(0o077)
+def check(ok):
+    if not ok:
+        raise SystemExit("核对失败，停止恢复。请检查原始快照、ID、来源和同名记录。")
+
+day = os.environ["DAY"]
+ledger = sqlite3.connect("file:cleanup.sqlite3?mode=ro", uri=True)
+rid, state, checksum, raw = ledger.execute(
+    "SELECT rid,state,sha256,payload FROM archives WHERE day=?", (day,)
+).fetchone()
+check(state == "deleted" and hashlib.sha256(raw.encode()).hexdigest() == checksum)
+saved = json.loads(raw)["evidence"]
+rule, rss, rows = saved["rule"], saved["rss"], saved["torrents"]
+check(rule["id"] == rid and rows)
+src = sqlite3.connect("file:data.db?mode=ro", uri=True)
+Path("candidate.db").touch(mode=0o600, exist_ok=False)
+dst = sqlite3.connect("candidate.db")
+src.backup(dst)
+dst.execute("PRAGMA foreign_keys=ON")
+
+def insert(table, obj):
+    columns = [r[1] for r in dst.execute(f"PRAGMA table_info({table})")]
+    check(set(obj) == set(columns))
+    fields = ",".join(f'"{k}"' for k in columns)
+    marks = ",".join("?" for k in columns)
+    dst.execute(f"INSERT INTO {table} ({fields}) VALUES ({marks})",
+                [obj[k] for k in columns])
+
+with dst:
+    check(dst.execute("SELECT url,aggregate,enabled FROM rssitem WHERE id=?",
+                      (rss["id"],)).fetchone() == (rss["url"], 1, 1))
+    check(not dst.execute(
+        "SELECT 1 FROM bangumi WHERE id=? OR official_title=? OR title_raw=? OR save_path=?",
+        (rid, rule["official_title"], rule["title_raw"], rule["save_path"])
+    ).fetchone())
+    insert("bangumi", rule)
+    for t in rows:
+        if "refer_id" in t:
+            t["bangumi_id"] = t.pop("refer_id")
+        check(t["bangumi_id"] == rid and t["rss_id"] in (None, rss["id"]))
+        check(not dst.execute("SELECT 1 FROM torrent WHERE url=? OR id=?",
+                              (t["url"], t["id"])).fetchone())
+        insert("torrent", t)
+    check(not dst.execute("PRAGMA foreign_key_check").fetchone())
+    check(dst.execute("PRAGMA integrity_check").fetchone() == ("ok",))
+dst.close()
+print("请在隔离环境复核 candidate.db，恢复的规则 ID 和种子行数为", rid, len(rows))
+PY
+```
+
+若只想暂停清理，关闭真删即可。若需卸载，先停止 RSS 刷新，恢复已删除规则所需的 AB 种子去重记录并核实，随后停用插件、撤销专用令牌，移走 `config/plugins/local/ab-rule-cleanup/`，保留私有档案。没有其它未签名插件时可关闭全局允许开关。单独卸载不能撤销删除，且旧源重播将失去插件保护。
+
+## 隔离验证与打包
+
+在 Life Tools 根目录运行，需 Bash、Git、uv 和 Python 3.14 环境。命令使用 [4.0.2 固定源码](https://github.com/EstrellaXD/Auto_Bangumi/tree/84f93f64598d630c09f6fd705c79584fb9deb96d)的锁定依赖、官方 `ab-plugin` 和临时数据库。测试使用构造样本、进程内 HTTP 和下载器替身，覆盖 SDK 表单、真实宿主加载、鉴权、删除、重启过滤及异常。与 Go 安装和 Release 流程独立。
+
+```bash
+(
+  set -eu
+  temp="$(mktemp -d)"
+  trap 'rm -rf -- "$temp"' EXIT
+  export UV_CACHE_DIR="$temp/uv-cache" TMPDIR="$temp"
+  git clone --depth 1 --branch 4.0.2 https://github.com/EstrellaXD/Auto_Bangumi.git "$temp/ab"
+  test "$(git -C "$temp/ab" rev-parse HEAD)" = 84f93f64598d630c09f6fd705c79584fb9deb96d
+  backend="$temp/ab/backend"
+  uv sync --directory "$backend" --frozen --python 3.14
+  export PATH="$backend/.venv/bin:$PATH" PYTHONPATH="$backend/src"
+  plugins/autobangumi_rule_cleanup/verify.sh
+  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.0.zip
+)
+```
+
+参考[插件开发指南](https://www.autobangumi.org/dev/plugins)、[REST API](https://www.autobangumi.org/api/)与[设计及验收口径](../specs/2026-12-28-autobangumi-rule-cleanup-design.md)。

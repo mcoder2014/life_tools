@@ -1,0 +1,267 @@
+"""只在临时目录加载 4.0.2，通过 ASGI 调真实 REST、鉴权、ORM 和 RSS 过滤器。"""
+
+import json
+import os
+import secrets
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
+
+import httpx2
+import pytest
+from ab_sdk import points
+from fastapi import FastAPI
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlmodel import SQLModel
+
+
+def check_restore_example(path):
+    # 逐字运行说明书中的离线恢复步骤，源库只读，输出须同时保留未清理的规则。
+    guide = (
+        Path(__file__).resolve().parents[3] / "docs/plugins/autobangumi_rule_cleanup.md"
+    )
+    snippet = (
+        guide.read_text()
+        .split("DAY=2025-07-01 python3 - <<'PY'\n", 1)[1]
+        .split("\nPY\n", 1)[0]
+    )
+    for src, dst in ((path, "cleanup.sqlite3"), ("sandbox.sqlite3", "data.db")):
+        with (
+            closing(sqlite3.connect(src)) as source,
+            closing(sqlite3.connect(dst)) as copy,
+        ):
+            source.backup(copy)
+    subprocess.run(
+        [sys.executable, "-c", snippet],
+        env={**os.environ, "DAY": "2025-01-03"},
+        check=True,
+    )
+    with closing(sqlite3.connect("candidate.db")) as db:
+        assert db.execute("SELECT id FROM bangumi ORDER BY id").fetchall() == [
+            (3,),
+            (5,),
+        ]
+        assert db.execute(
+            "SELECT bangumi_id FROM torrent ORDER BY bangumi_id"
+        ).fetchall() == [(3,), (5,)]
+
+
+@pytest.fixture
+async def isolated(tmp_path, monkeypatch):
+    # AB 初次 import 即会写 config，必须先隔离 cwd 和环境变量。
+    package = Path("dist/ab-rule-cleanup-0.1.0.zip").resolve()
+    monkeypatch.chdir(tmp_path)
+    for key in list(os.environ):
+        if key.startswith("AB_"):
+            monkeypatch.delenv(key)
+    with ZipFile(package) as archive:
+        assert sorted(archive.namelist()) == [
+            "cleanup.py",
+            "evidence.py",
+            "ledger.py",
+            "plugin.toml",
+        ]
+        archive.extractall("local/ab-rule-cleanup")
+    from module.database import combine
+
+    engine = create_async_engine("sqlite+aiosqlite:///sandbox.sqlite3")
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+    monkeypatch.setattr(
+        combine,
+        "async_session_factory",
+        async_sessionmaker(engine, expire_on_commit=False),
+    )
+    yield
+    await engine.dispose()
+
+
+async def test_installed_package_and_real_delete(isolated, monkeypatch):
+    from module.api import downloader, program, v1
+    from module.database import Database
+    from module.manager.torrent import TorrentManager
+    from module.models import Bangumi, Config, RSSItem, Torrent
+    from module.plugin import PluginManager, host
+    from module.plugin.loader import discover
+    from module.rss.engine import RSSEngine
+
+    now = datetime(2025, 1, 1, 4, tzinfo=UTC)
+    url = "https://example.invalid/Download/" + "a" * 40 + ".torrent"
+    source = "https://example.invalid/aggregate"
+    fields = dict(
+        official_title="Example Show",
+        title_raw="Example Show",
+        season=1,
+        group_name="Demo",
+        rss_link=f", {source}, ",
+        filter="",
+        save_path="/example/Season 1",
+        archived=True,
+    )
+    async with Database() as db:
+        user = await db.user.create_user("example", secrets.token_hex(16))
+        _, raw = await db.auth.create_api_token(user.id, name="test", scope="api")
+        db.add(
+            RSSItem(
+                id=8,
+                url=source,
+                enabled=True,
+                aggregate=True,
+                connection_status="healthy",
+            )
+        )
+        db.add(Bangumi(id=3, **fields))
+        db.add(
+            Bangumi(
+                id=5,
+                official_title="Another",
+                title_raw="Another",
+                save_path="/other",
+                rss_link=source,
+            )
+        )
+        await db.commit()
+        db.add(
+            Torrent(
+                bangumi_id=3,
+                rss_id=8,
+                name="[Demo] Example Show - 01",
+                url=url,
+                downloaded=True,
+            )
+        )
+        db.add(
+            Torrent(
+                bangumi_id=5,
+                rss_id=8,
+                name="Other",
+                url="https://example.invalid/other",
+                downloaded=True,
+            )
+        )
+        await db.commit()
+    media = Path("media-sentinel")
+    media.write_text("unchanged")
+    # 唯一的下载器边界使用替身，模拟旧任务已移除、另有无关下载在运行。
+    busy = dict(
+        hash="b" * 40,
+        name="Other",
+        tags="ab:5",
+        save_path="/other",
+        downloader_id="default",
+        progress=0.25,
+        state="downloading",
+    )
+    monkeypatch.setattr(downloader, "list_torrents", AsyncMock(return_value=[busy]))
+    remove_tasks = AsyncMock(side_effect=AssertionError("downloader mutation"))
+    monkeypatch.setattr(TorrentManager, "delete_torrents", remove_tasks)
+    # 发行镜像由构建流程写版本号。源码树的默认值是 DEV_VERSION。
+    monkeypatch.setattr(program, "VERSION", "4.0.2")
+    app = FastAPI()
+    app.state.ctx = SimpleNamespace(
+        is_running=True, first_run=False, check_downloader=AsyncMock(return_value=True)
+    )
+    app.include_router(v1, prefix="/api")
+    pid = "ab-rule-cleanup"
+    conf = Config()
+    conf.plugins.allow_unsigned = True
+    conf.plugins.enabled[pid] = True
+    conf.plugins.options[pid] = dict(api_token=raw, days=1, delete_enabled=True)
+    loader = partial(
+        discover,
+        local_root=Path("local"),
+        builtin_root=Path("absent"),
+        catalog_root=Path("absent"),
+        entry_point_group="test-none",
+    )
+    manager = PluginManager(conf, registry=host.get_registry(), discover_fn=loader)
+    await manager.start()
+    host.set_runner(manager.runner)
+    try:
+        (status,) = manager.statuses()
+        assert status.state == "active", status.error
+        assert status.config_schema["properties"]["api_token"]["secret"] is True
+        from module.plugin.secrets import mask_options
+
+        assert (
+            mask_options(conf.plugins.options[pid], status.config_schema)["api_token"]
+            == "********"
+        )
+        task = manager.registry.providers(points.SCHEDULED_TASK)[
+            pid + "/daily"
+        ].factory()
+        assert task.interval == 30
+        client = partial(httpx2.AsyncClient, transport=httpx2.ASGITransport(app=app))
+        async with client(base_url="http://test") as unauthenticated:
+            assert (
+                await unauthenticated.get("/api/v1/bangumi/get/all")
+            ).status_code == 401
+        code = sys.modules["ab_plugin_ab_rule_cleanup.cleanup"]
+        for day in range(3):
+            current = now + timedelta(days=day)
+            async with Database() as db:
+                feed = await db.rss.search_id(8)
+                feed.last_checked_at = current.isoformat()
+                await db.commit()
+            with (
+                patch.object(code, "local_now", return_value=current),
+                patch.object(httpx2, "AsyncClient", client),
+            ):
+                await task.run()
+        path = Path("config/plugin-data") / pid / "cleanup.sqlite3"
+        with closing(sqlite3.connect(path)) as db:
+            results = db.execute(
+                "SELECT status,reason FROM runs ORDER BY day"
+            ).fetchall()
+            assert results == [("ok", None), ("ok", None), ("deleted", None)], (
+                db.execute("SELECT reason FROM checks").fetchall()
+            )
+            data = json.loads(db.execute("SELECT payload FROM archives").fetchone()[0])
+            assert data["evidence"]["torrents"][0]["url"] == url
+            assert raw.encode() not in path.read_bytes()
+        check_restore_example(path)
+        assert media.read_text() == "unchanged"
+        remove_tasks.assert_not_awaited()
+        async with Database() as db:
+            assert [r.id for r in await db.bangumi.search_all()] == [5]
+            assert [r.bangumi_id for r in await db.torrent.search_all()] == [5]
+            assert (await db.rss.search_id(8)).enabled
+            # 模拟聚合源先重建规则，再实际走宿主 check_new、匹配、过滤和投递。
+            db.add(Bangumi(id=9, **fields))
+            await db.commit()
+        await manager.reload(pid)
+        async with Database() as db:
+            from module.downloader import AddResult
+
+            engine = RSSEngine(db)
+            new_url = url.replace("a" * 40, "c" * 40)
+            revised_url = url.replace("a" * 40, "d" * 40)
+            sample = [
+                Torrent(name="[Demo] Example Show - " + number, url=link, rss_id=8)
+                for number, link in [
+                    ("01", url),
+                    ("02", new_url),
+                    ("01v2", revised_url),
+                ]
+            ]
+            assert len(await db.torrent.check_new(sample)) == 3
+            engine._get_torrents = AsyncMock(return_value=sample)
+            add = AsyncMock(return_value=AddResult.ADDED)
+            pool = SimpleNamespace(
+                get=AsyncMock(return_value=SimpleNamespace(add_torrent=add))
+            )
+            await engine.refresh_rss(pool)
+            assert [call.args[0].url for call in add.await_args_list] == [
+                new_url,
+                revised_url,
+            ]
+    finally:
+        host.set_runner(None)
+        await manager.stop()

@@ -6,6 +6,7 @@ on:
       - '.github/workflows/python-test.yml'
       - 'cli/video_subtitle/**'
       - 'skills/qieman-sync/**'
+      - 'plugins/autobangumi_rule_cleanup/**'
   push:
     branches:
       - master
@@ -13,6 +14,7 @@ on:
       - '.github/workflows/python-test.yml'
       - 'cli/video_subtitle/**'
       - 'skills/qieman-sync/**'
+      - 'plugins/autobangumi_rule_cleanup/**'
 
 permissions:
   contents: read
@@ -70,3 +72,39 @@ jobs:
           echo '## Python test reminder' >> "$GITHUB_STEP_SUMMARY"
           echo '' >> "$GITHUB_STEP_SUMMARY"
           echo '`python3 -m unittest cli/video_subtitle/video_subtitle_test.py` failed. This workflow is advisory and does not block release packaging.' >> "$GITHUB_STEP_SUMMARY"
+
+  autobangumi:
+    name: AutoBangumi 4.0.2 plugin
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: EstrellaXD/Auto_Bangumi
+          ref: 84f93f64598d630c09f6fd705c79584fb9deb96d # 4.0.2
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Test with the host and package with its SDK
+        run: |
+          python -m pip install 'uv==0.13.13'
+          backend="$GITHUB_WORKSPACE/upstream/backend"
+          uv sync --directory "$backend" --frozen --python 3.14
+          export PATH="$backend/.venv/bin:$PATH"
+          export PYTHONPATH="$backend/src"
+          plugins/autobangumi_rule_cleanup/verify.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab-rule-cleanup
+          path: plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-*.zip
+          if-no-files-found: error
+      - if: failure()
+        run: |
+          echo "::warning::AutoBangumi plugin verification or packaging failed"
+          echo "AutoBangumi plugin verification or packaging failed." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,8 @@
+[plugin]
+id = "ab-rule-cleanup"
+name = "长期无更新规则清理"
+version = "0.1.0"
+sdk = "==0.6.0"
+entry = "cleanup:RuleCleanup"
+description = "观察聚合订阅规则与任务，默认模拟。启用真删后每天至多清理一条，保留旧资源去重。仅适配 AB 4.0.2。"
+extension_points = ["scheduled_task", "torrent.filter"]
