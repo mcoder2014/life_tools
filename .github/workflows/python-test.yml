@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/python-test.yml'
       - 'cli/ab_review/**'
+      - 'docs/cli/ab_review*.md'
       - 'cli/video_subtitle/**'
       - 'skills/qieman-sync/**'
       - 'plugins/autobangumi/**'
@@ -15,6 +16,7 @@ on:
     paths:
       - '.github/workflows/python-test.yml'
       - 'cli/ab_review/**'
+      - 'docs/cli/ab_review*.md'
       - 'cli/video_subtitle/**'
       - 'skills/qieman-sync/**'
       - 'plugins/autobangumi/**'
@@ -86,7 +88,7 @@ jobs:
           echo '`python3 -m unittest cli/video_subtitle/video_subtitle_test.py` failed. This workflow is advisory and does not block release packaging.' >> "$GITHUB_STEP_SUMMARY"
 
   autobangumi:
-    name: AutoBangumi 4.0.2 plugin
+    name: AutoBangumi 4.0.2 plugins
     runs-on: ubuntu-latest
     timeout-minutes: 12
     continue-on-error: true
@@ -111,6 +113,11 @@ jobs:
           export PATH="$backend/.venv/bin:$PATH"
           export PYTHONPATH="$backend/src"
           plugins/autobangumi/verify.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ab-review-notice
+          path: plugins/autobangumi/dist/ab-review-notice-*.zip
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: ab-rule-cleanup

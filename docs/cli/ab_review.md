@@ -2,13 +2,13 @@
 
 **第一次使用**请先读 [Linux 部署、验收与故障恢复](ab_review_deploy.md)。下文是日常操作说明。日常使用建议选择 `--auto`。这条独立的后台流程不参与订阅、投递和改名，运行失败也不会阻止原有下载。
 
-`ab_review` 核对标记为已下载的发布标题，回答两个问题。模型能否从混合语言的标题里识别作品和集数？即使它和原规则意见相同，有没有其他证据说明归属可疑？
+`ab_review` 核对标记为已下载且具有受支持蜜柑详情页的发布标题，回答两个问题。模型能否从混合语言的标题里识别作品和集数？即使它和原规则意见相同，有没有其他证据说明归属可疑？
 
 这是独立的只读工具。适用于 Linux 和 macOS，使用 Python 3.9+ 标准库。从仓库根目录运行，不进入默认安装或发布包。导出器针对 AutoBangumi 4.0.2 的 SQLite 表结构。工具不会安装插件、修改规则、投递种子、移动文件或调用 Emby。
 
 ## 不用逐条确认的运行方式
 
-在 Linux 主机上可使用[五分钟定时任务与状态提醒](ab_review_deploy.md#monitor)，首次初始化排除已有下载。后台按需请求模型，AB 插件只读取跳过摘要和心跳。
+在 Linux 主机上可使用[五分钟定时任务与状态提醒](ab_review_deploy.md#monitor)，首次初始化排除已有下载。后台按需请求模型，[番剧识别跳过提醒](../plugins/autobangumi/review-notice.md)插件只读取跳过摘要和心跳。
 
 ```mermaid
 flowchart LR
@@ -23,10 +23,10 @@ flowchart LR
 `--auto` 不需要准备作品绑定表或人工集号对照。自动模式只输出两个业务动作。`suggest` 把建议写进报告，`skip` 结束本次判断并省略季集建议。收到提醒可以不操作。程序不等待回复，不自动移动文件，也无法阻止 AB 自己的误分。`state` 保留底层模型任务的诊断信息，`review` 仅说明模型没有可靠结论，不代表待办。可重试错误会按恢复策略在后台尝试，计费结果不明的任务不自动重发。
 
 1. 蜜柑页面须由当前解析器从受支持的站点采集。将标题做 Unicode 规范化、大小写和空白处理后，按完整作品名或完整别名匹配，保留标点。少于四个字母、数字或汉字的名称、子串命中、同名多解都不给建议。显式季号可用于区分同名作品，第二季及以后缺乏季号就跳过。
-2. 独立检查模型、来源、历史规则、原始标题和同批次冲突。非零偏移、AB 已建议更改偏移、来源互相矛盾、合集、番外、集号不明或系统异常都会跳过。有标记但建议偏移为零时，记录 `ab_signal=metadata`，仍执行其余检查。详见 [AB 关于 TMDB 更新滞后和偏移提醒的说明](https://github.com/EstrellaXD/Auto_Bangumi/issues/1072#issuecomment-6311880682)。
+2. 独立检查模型、来源、历史规则、原始标题和同批次冲突。匹配规则含非零偏移、AB 待复核标记带非零偏移建议、来源互相矛盾、合集、番外、集号不明或系统异常都会跳过。有标记但建议偏移为零或为空时，记录 `ab_signal=metadata`，仍执行其余检查。详见 [AB 关于 TMDB 更新滞后和偏移提醒的说明](https://github.com/EstrellaXD/Auto_Bangumi/issues/1072#issuecomment-6311880682)。
 3. `counts.suggested` 与 `counts.skipped` 合计为样本数。自动核对只能衡量建议覆盖率，不推断真实分季的准确率。可选的 [站内提醒和增量导出](ab_review_deploy.md#auto) 无需下载器写权限。
 
-已完成第 1 节抽样、准备好密钥时，可用下列命令处理一份新快照。初始化只执行一次。`--fetch-site` 只在有未完成任务时补采缺失的公开来源，允许 `mikanani.me` 和 `mikanime.tv`，遇到重定向不跟随。`--live` 会计费。第二条报告命令只读取本地结果。
+已完成第 1 节抽样、准备好密钥时，可用下列命令处理一份新快照。只在全新的工作目录初始化一次来源缓存和报告目录。`--fetch-site` 只在有未完成任务时补采缺失的公开来源，允许 `mikanani.me` 和 `mikanime.tv`，遇到重定向不跟随。`--live` 可能产生费用。第二条报告命令只读取本地结果。
 
 ```sh
 mkdir -m 700 "$work/outbox"
@@ -81,7 +81,7 @@ python3 -B -m cli.ab_review "$work/snapshot.json" --state "$work/reviews.sqlite"
 
 ### 可选的全量冲突审计
 
-抽样会遗漏同名记录。要找出所有可导出的同标题、重复发布和同季集多版本，单独执行下列命令。全量快照最多 100,000 条，可用于 `--audit-only` 或通过本机管道交给 `feed` 筛选新增记录，放进收费监听器也不会触发模型请求。
+抽样会遗漏同名记录。要找出所有可导出的同标题、重复发布和同季集多版本，单独执行下列命令。全量快照须有 1 至 100,000 条符合条件的记录和非空规则目录，可用于 `--audit-only` 或通过本机管道交给 `feed` 筛选新增记录，放进收费监听器也不会触发模型请求。
 
 ```sh
 docker exec -i AutoBangumi python -B - /app/data/data.db --audit \
@@ -172,7 +172,7 @@ python3 -B -m cli.ab_review.report "$work/snapshot.json" \
 ## 5. 带人工对照的评测监听模式
 
 ```sh
-mkdir -m 700 "$work/inbox" "$work/outbox"
+mkdir -p -m 700 "$work/inbox" "$work/outbox"
 cp "$work/snapshot.json" "$work/inbox/batch-01.tmp"
 mv "$work/inbox/batch-01.tmp" "$work/inbox/batch-01.json"
 python3 -B -m cli.ab_review "$work/inbox" --state "$work/reviews.sqlite" \
@@ -191,4 +191,4 @@ python3 -B -m cli.ab_review "$work/inbox" --state "$work/reviews.sqlite" \
 python3 -B -m unittest discover -s cli/ab_review/tests -v
 ```
 
-测试只使用合成标题、临时 SQLite 和模拟返回，不需要密钥或外部服务。
+测试只使用合成标题、临时 SQLite 和模拟返回，不需要密钥或外部服务。站内插件的离线测试和安装验证见[插件手册](../plugins/autobangumi/review-notice.md#verify)。

@@ -1,11 +1,13 @@
 """只在临时目录加载 4.0.2，通过 ASGI 调真实 REST、鉴权、ORM 和 RSS 过滤器。"""
 
+import asyncio
 import json
 import os
 import secrets
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -55,9 +57,14 @@ def check_restore_example(path):
 
 
 @pytest.fixture
-async def isolated(tmp_path, monkeypatch):
+def packages():
+    return Path("dist").resolve()
+
+
+@pytest.fixture
+async def isolated(tmp_path, monkeypatch, packages):
     # AB 初次 import 即会写 config，必须先隔离 cwd 和环境变量。
-    package = Path("dist/ab-rule-cleanup-0.1.2.zip").resolve()
+    package = packages / "ab-rule-cleanup-0.1.2.zip"
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
         if key.startswith("AB_"):
@@ -86,6 +93,75 @@ async def isolated(tmp_path, monkeypatch):
     )
     yield engine
     await engine.dispose()
+
+
+def discover_local():
+    from module.plugin.loader import discover
+
+    return discover(
+        local_root=Path("local"),
+        builtin_root=Path("absent"),
+        catalog_root=Path("absent"),
+        entry_point_group="test-none",
+    )
+
+
+async def test_installed_plugins_coexist(isolated, packages, monkeypatch):
+    """两个独立 ZIP 同时启用。通过真实的宿主通知中心和 KV 验证重载去重。"""
+    from module.conf import settings
+    from module.database import Database
+    from module.models import Config
+    from module.plugin import PluginManager, context, host
+
+    notice, cleanup = "ab-review-notice", "ab-rule-cleanup"
+    with ZipFile(packages / f"{notice}-0.2.0.zip") as archive:
+        assert sorted(archive.namelist()) == ["notice_plugin.py", "plugin.toml"]
+        archive.extractall(Path("local") / notice)
+    monkeypatch.setattr(settings.notification, "enable", False)
+    conf = Config()
+    conf.plugins.allow_unsigned = True
+    conf.plugins.enabled.update({notice: True, cleanup: True})
+    conf.plugins.options[cleanup] = {"api_token": "test-only"}
+    manager = PluginManager(
+        conf, registry=host.get_registry(), discover_fn=discover_local
+    )
+    await manager.start()
+    try:
+        states = {s.id: s.state for s in manager.statuses()}
+        assert states == {notice: "active", cleanup: "active"}
+        root = Path("config/plugin-data")
+        incoming = root / notice / "incoming"
+        incoming.mkdir(parents=True)
+        heartbeat = {"version": 1, "state": "ok", "time": int(time.time())}
+        (incoming / "health.json").write_text(json.dumps(heartbeat))
+        (incoming / ("skip-" + "a" * 64 + ".json")).write_text(
+            json.dumps({"version": 1, "skipped": [[7, "source"], [8, "model"]]})
+        )
+        for _ in range(2):
+            tasks = manager.registry.providers(points.SCHEDULED_TASK)
+            assert tasks[cleanup + "/daily"].factory().interval == 30
+            digest = tasks[notice + "/digest"].factory()
+            assert (digest.initial_delay, digest.interval) == (30, 900)
+            await digest.run()
+            await asyncio.gather(*context._notify_tasks)
+            await manager.reload(notice)
+        async with Database() as db:
+            messages = await db.inbox.list()
+            assert sorted(m.kind for m in messages) == [
+                notice + ".connected",
+                notice + ".skipped",
+            ]
+            assert all(m.count == 1 for m in messages)
+            assert any("#7、#8" in m.body for m in messages)
+        conf.plugins.enabled[notice] = False
+        await manager.apply_settings()
+        assert set(manager.registry.providers(points.SCHEDULED_TASK)) == {
+            cleanup + "/daily"
+        }
+        assert (root / cleanup / "cleanup.sqlite3").is_file()
+        assert not (root / notice / "cleanup.sqlite3").exists()
+    finally:
+        await manager.stop()
 
 
 @pytest.mark.parametrize(
@@ -121,7 +197,6 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     from module.manager.torrent import TorrentManager
     from module.models import Bangumi, Config, RenameOperation, RSSItem, Torrent
     from module.plugin import PluginManager, host
-    from module.plugin.loader import discover
     from module.rss.engine import RSSEngine
 
     now = datetime(2025, 1, 1, 4, tzinfo=UTC)
@@ -327,14 +402,9 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
         await conflicts(150)
     if scenario == "empty-trusted":
         conf.plugins.options[pid]["trust_empty_downloads"] = True
-    loader = partial(
-        discover,
-        local_root=Path("local"),
-        builtin_root=Path("absent"),
-        catalog_root=Path("absent"),
-        entry_point_group="test-none",
+    manager = PluginManager(
+        conf, registry=host.get_registry(), discover_fn=discover_local
     )
-    manager = PluginManager(conf, registry=host.get_registry(), discover_fn=loader)
     await manager.start()
     host.set_runner(manager.runner)
     try:

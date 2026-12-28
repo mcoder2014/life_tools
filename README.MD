@@ -62,7 +62,8 @@
 | Experimental CLI | `codex_inspector` | `cli/codex_inspector/` | `codex_inspector` | 本机只读查看 Codex 会话、token 用量、活跃度和记忆内容 | [docs/cli/codex_inspector.md](docs/cli/codex_inspector.md) |
 | Experimental CLI | `ab_review` | `cli/ab_review/` | `python3 -m cli.ab_review` | 定时只读核对 AutoBangumi 新增记录，DeepSeek 无法判断时跳过，可选站内摘要和状态提醒 | [使用说明](docs/cli/ab_review.md) · [部署与恢复](docs/cli/ab_review_deploy.md) |
 | Plugin | Alfred Remote Upload | `plugins/alfred_remote_upload/` | `Remote Upload.alfredworkflow` | 将剪贴板图片或 Finder 单文件上传到 SSH 主机，并复制远端路径 | [docs/plugins/alfred_remote_upload.md](docs/plugins/alfred_remote_upload.md) |
-| Plugin | AutoBangumi 规则清理 | `plugins/autobangumi/ab-rule-cleanup/` | `ab-rule-cleanup-0.1.2.zip` | 每天观察聚合订阅的任务接收情况，默认模拟，真删前存档并保留去重 | [安装、验证和恢复](docs/plugins/autobangumi/rule-cleanup.md) |
+| Plugin | AutoBangumi 站内提醒 | `plugins/autobangumi/ab-review-notice/` | `ab-review-notice-0.2.0.zip` | 汇总 `ab_review` 的跳过记录，按心跳提示连接状态，不参与下载 | [安装、验收和停用](docs/plugins/autobangumi/review-notice.md) |
+| Plugin | AutoBangumi 规则清理 | `plugins/autobangumi/ab-rule-cleanup/` | `ab-rule-cleanup-0.1.2.zip` | 默认模拟，观察期默认 180 天，显式开启真删后每天最多清理一条规则 | [安装、验证和恢复](docs/plugins/autobangumi/rule-cleanup.md) |
 | Plugin | Dia Tabs | `plugins/dia_tabs/` | MV3 扩展 + `Dia Tabs.alfredworkflow` | 保存原始网页标题，批量复制链接，通过 Alfred 搜索并精确激活已有标签 | [docs/plugins/dia_tabs.md](docs/plugins/dia_tabs.md) |
 | Plugin | Ulanzi D200X Command Executor | `plugins/unlanzi_d200x/command_executor/` | `.ulanziPlugin` | 每个按键独立配置并执行 macOS Shell 命令 | [插件文档](plugins/unlanzi_d200x/docs/README.md) |
 | Plugin | Emby 字幕插件 | `emby_plugins/video_subtitle/` | `LifeTools.Emby.VideoSubtitle.Emby.dll` | 在 Emby 后台调用 `video_subtitle` 生成字幕 | [docs/plugins/emby_video_subtitle.md](docs/plugins/emby_video_subtitle.md) |
@@ -132,6 +133,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m py_compile \
   cli/video_subtitle/video_subtitle.py \
   cli/video_subtitle/video_subtitle_test.py \
   cli/video_subtitle/lib/*.py
+```
+
+AutoBangumi 的只读核对工具和站内提醒可使用 Python 3.9+ 离线测试，无需密钥。
+
+```bash
+python3 -B -m unittest discover -s cli/ab_review/tests
+python3 -B -m unittest discover -s plugins/autobangumi/tests -p test_notice.py
 ```
 
 AutoBangumi 4.0.2 插件的[隔离验证与打包](plugins/autobangumi/README.md#verify)使用 Python 3.14、SDK 0.6.0 和锁定的宿主依赖。安装包可从对应提交的 Python Test Reminder 工作流下载，不随根目录安装脚本或 GitHub Release 分发。
