@@ -4,7 +4,7 @@
 
 ## 安装
 
-使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.0.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
+使用 CI 的 `ab-rule-cleanup` 产物里的 `ab-rule-cleanup-0.1.1.zip`，或按下方步骤自行打包。插件未签名，在 AB 进程内执行。开启未签名插件会放宽整个实例的限制，先检查本地和 pip 插件来源。
 
 1. 停止 AB，完整备份同一时点的 `config/` 和 `data/`，包含 SQLite 伴随文件。将两份备份放在仅管理员可读的位置，先在隔离副本演练恢复。不要让副本连接真实 RSS、下载器或媒体。
 2. 在含有 AB 持久化 `config/` 的目录执行以下命令。首次安装应创建新目录。容器部署时使用映射到容器内 `/app/config` 的宿主目录。确认 AB 运行用户能读插件、能写 `config/plugin-data/`。
@@ -15,12 +15,14 @@
   test -d config
   mkdir -p config/plugins/local
   mkdir config/plugins/local/ab-rule-cleanup
-  unzip ab-rule-cleanup-0.1.0.zip -d config/plugins/local/ab-rule-cleanup
+  unzip ab-rule-cleanup-0.1.1.zip -d config/plugins/local/ab-rule-cleanup
 )
 ```
 
 3. 启动 AB，在设置中允许未签名插件，找到“长期无更新规则清理”。在“用户与访问控制”创建专用 `api` 权限令牌，填入插件表单，保持“启用真删除”关闭，保存并启用插件。确认插件状态为 active，AB 主程序已运行。使用 AB 进程内的本机监听端口，容器外的端口映射不参与。
 4. 令牌具有写权限。SDK 的密码框和读接口掩码不能加密磁盘配置。保护 `config/`、`data/`、备份与后台账号。排障时只分享脱敏的状态和计数。不要上传配置、原始档案、订阅链接或完整宿主日志。
+
+从 0.1.0 升级时先关闭真删、停机并完成上述备份。把原插件目录移出发现目录，按步骤 2 安装完整的新 ZIP。保留原 `config/plugin-data/ab-rule-cleanup/` 及配置。新开关默认关闭。回退到旧版时先关闭真删并停机，另做备份。旧版严格校验配置，需在运行配置中移除插件的 `read_local_conflicts` 字段。切回原插件目录，保留最新档案和完整备份。
 
 ## 配置与运行
 
@@ -31,6 +33,7 @@
 | 每天执行时间 | 04:00 | AB 进程本地时间，24 小时制 HH:MM，容器需核对时区 |
 | 连续未见新接收任务的天数 | 180 | 1 至 3650，累计秒数严格超过天数乘以 86400 才入选 |
 | 白名单 | 空 | 按规则数字 ID 添加标签，如逐个输入 `12`、`35` 并回车。保护该 ID，移除后重新观察 |
+| 满页时只读核对本机整理冲突 | 关 | `read_local_conflicts` 只在恰好 100 条时按下节核实本机数据库。此项不启用真删 |
 | 信任全局空任务列表（有误删风险） | 关 | 单独确认后允许在整个 `Bangumi` 分类没有任务时累计观察期。此项不启用真删 |
 | 启用真删除 | 关 | 仅打开时允许 DELETE。关闭后保留以往真删档案的去重保护 |
 
@@ -49,7 +52,15 @@
 
 只有在可靠直连、能独立确认列表确实为空，且已验证故障能正确上报时，才考虑打开“信任全局空任务列表”。开启即接受故障伪装成空列表导致误删的风险。此项不会跳过连通性、连续观察、白名单或删后任务保留检查。来源健康度也只能依据 AB 提供的证据。RSS 站点返回 HTTP 503 时，宿主仍可能给出 `healthy` 和新鲜的 `last_checked_at`。这两个字段不能证明上游正常，订阅异常或长期缺少预期更新时请关闭真删并核对实际来源。
 
-[4.0.2 的整理冲突查询](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/database/rename_operation.py#L368-L375)只显示最新 100 条，没有总数和下一页。**返回 100 条或冲突信息不完整时，整轮停止。** 即使当前页面没有目标规则，也不能排除较早的关联冲突。不要为消除提示而清空冲突。
+### 整理冲突超过一页时
+
+[4.0.2 的整理冲突查询](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/database/rename_operation.py#L368-L375)只显示最新 100 条，没有总数和下一页。**默认满 100 条就停止本轮。** 首页没有目标规则也不能排除较早的关联冲突。不要清空冲突或放宽目录权限。
+
+若确认 AB、插件和本机 API 属于同一个 4.0.2 进程，使用[官方 SQLite 路径](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/conf/__init__.py#L8)和[宿主 WAL 模式](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/database/engine.py#L30-L45)，可以保持模拟，在后台单独打开“满页时只读核对本机整理冲突”。不要共用插件专用令牌。下次正常扫描后按下文查询 `runs` 和 `checks`，核对已知冲突的规则受到保护、无关规则可建立基线。失败日不计入连续观察。
+
+- 开关只在接口恰好返回 100 条时生效。插件以 AB 工作目录为准，仅对固定 `data/data.db` 开启短时只读连接，使用 `mode=ro`、`query_only` 和一致性读事务。使用现有的 WAL 和 SHM，拒绝软链接。没有自定义路径、写库、修改权限或处理冲突的操作。
+- 为排除内容相似的旧备份，仅统计当前专用令牌在这次 GET 期间的[鉴权使用记录](https://github.com/EstrellaXD/Auto_Bangumi/blob/4.0.2/backend/src/module/application/auth.py#L51-L66)是否唯一命中。核对规则 ID 与目录，检查整理表、条数和全部冲突的更新时间降序。逐条对照接口首页的 ID、状态、类型、规则 ID、目录、新旧任务哈希及时间。仅在内存中使用这些冲突字段。即使旧 ID 已移除，也按目录和任务哈希独立保护，其它规则可继续观察。
+- 读不到活动库或伴随文件、鉴权审计未更新、接口不一致、时间重复或异常、字段缺失、查询超时或同轮库文件及冲突发生变化时停止。初筛、临删、删后都核对，删后发现问题保留 `pending`。不能用打开此开关来绕过下载器、白名单或时间门槛。异地副本、其它版本、非标准目录或不支持 WAL 的环境请保持关闭。
 
 ### 真删和重播
 
@@ -180,7 +191,7 @@ PY
   uv sync --directory "$backend" --frozen --python 3.14
   export PATH="$backend/.venv/bin:$PATH" PYTHONPATH="$backend/src"
   plugins/autobangumi_rule_cleanup/verify.sh
-  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.0.zip
+  unzip -t plugins/autobangumi_rule_cleanup/dist/ab-rule-cleanup-0.1.1.zip
 )
 ```
 

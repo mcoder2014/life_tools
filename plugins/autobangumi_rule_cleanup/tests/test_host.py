@@ -18,6 +18,7 @@ import httpx2
 import pytest
 from ab_sdk import points
 from fastapi import FastAPI
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel
 
@@ -32,7 +33,7 @@ def check_restore_example(path):
         .split("DAY=2025-07-01 python3 - <<'PY'\n", 1)[1]
         .split("\nPY\n", 1)[0]
     )
-    for src, dst in ((path, "cleanup.sqlite3"), ("sandbox.sqlite3", "data.db")):
+    for src, dst in ((path, "cleanup.sqlite3"), ("data/data.db", "data.db")):
         with (
             closing(sqlite3.connect(src)) as source,
             closing(sqlite3.connect(dst)) as copy,
@@ -56,7 +57,7 @@ def check_restore_example(path):
 @pytest.fixture
 async def isolated(tmp_path, monkeypatch):
     # AB 初次 import 即会写 config，必须先隔离 cwd 和环境变量。
-    package = Path("dist/ab-rule-cleanup-0.1.0.zip").resolve()
+    package = Path("dist/ab-rule-cleanup-0.1.1.zip").resolve()
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
         if key.startswith("AB_"):
@@ -64,14 +65,18 @@ async def isolated(tmp_path, monkeypatch):
     with ZipFile(package) as archive:
         assert sorted(archive.namelist()) == [
             "cleanup.py",
+            "conflicts.py",
             "evidence.py",
             "ledger.py",
             "plugin.toml",
         ]
         archive.extractall("local/ab-rule-cleanup")
     from module.database import combine
+    from module.database.engine import _set_sqlite_pragmas_async
 
-    engine = create_async_engine("sqlite+aiosqlite:///sandbox.sqlite3")
+    Path("data").mkdir(exist_ok=True)
+    engine = create_async_engine("sqlite+aiosqlite:///data/data.db")
+    event.listen(engine.sync_engine, "connect", _set_sqlite_pragmas_async)
     async with engine.begin() as conn:
         await conn.run_sync(SQLModel.metadata.create_all)
     monkeypatch.setattr(
@@ -79,7 +84,7 @@ async def isolated(tmp_path, monkeypatch):
         "async_session_factory",
         async_sessionmaker(engine, expire_on_commit=False),
     )
-    yield
+    yield engine
     await engine.dispose()
 
 
@@ -88,6 +93,12 @@ async def isolated(tmp_path, monkeypatch):
     [
         "success",
         "conflict-page",
+        "local-id-101",
+        "local-path-150",
+        "local-new-hash",
+        "local-old-hash",
+        "local-success",
+        "local-late",
         "late-hash",
         "late-directory",
         "late-conflict",
@@ -193,19 +204,34 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     qb = httpx2.AsyncClient(transport=httpx2.MockTransport(qb_response))
     monkeypatch.setattr(QbDownloader, "_new_client", lambda self: qb)
 
+    local = scenario.startswith("local-")
+
     async def conflicts(count):
         async with Database() as db:
             for i in range(count):
+                # 最新 100 条均无关。旧 ID 可能已经不在库，仍要独立检查目录和两个任务哈希。
+                related = i == 0 and not local
+                owner = 900 + i % 16 if local else 5
+                if related or (scenario == "local-id-101" and i == count - 101):
+                    owner = 3
+                same_path = related or (scenario == "local-path-150" and i == 0)
+                same_new = scenario == "local-new-hash" and i == 0
+                same_old = scenario == "local-old-hash" and i == 0
                 db.add(
                     RenameOperation(
                         state="conflict",
-                        downloader_type="qbittorrent",
-                        bangumi_id=3 if i == 0 else 5,
-                        new_task_id=f"{i + 1:040x}",
-                        save_path=fields["save_path"] if i == 0 else "/other",
+                        downloader_type="qbittorrent:0123456789ab",
+                        bangumi_id=owner,
+                        new_task_id="a" * 40 if same_new else f"{i + 1:040x}",
+                        old_task_id="a" * 40
+                        if same_old
+                        else (None if i < 16 else f"{i + 500:040x}"),
+                        save_path=fields["save_path"]
+                        if same_path
+                        else f"/other/{i % 18}",
                         source_path=f"example-{i}.mkv",
                         target_path=f"target-{i}.mkv",
-                        updated_at=now + timedelta(seconds=i),
+                        updated_at=now + timedelta(seconds=i, microseconds=i % 2),
                     )
                 )
             await db.commit()
@@ -213,6 +239,11 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     delete = TorrentManager.delete_rule
 
     async def raced(manager, rid, file=False):
+        if scenario == "local-late":
+            async with Database() as db:
+                hidden = await db.rename_operation.get(1)
+                hidden.bangumi_id = rid
+                await db.commit()
         if scenario.startswith("late-"):
             # 客户端已通过所有预检。插入没有 ab:<id> 的新任务或整理冲突。
             if scenario == "late-conflict":
@@ -244,6 +275,9 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
     conf.plugins.allow_unsigned = True
     conf.plugins.enabled[pid] = True
     conf.plugins.options[pid] = {"api_token": raw, "days": 1, "delete_enabled": True}
+    if local:
+        conf.plugins.options[pid]["read_local_conflicts"] = True
+        await conflicts(150)
     if scenario == "empty-trusted":
         conf.plugins.options[pid]["trust_empty_downloads"] = True
     loader = partial(
@@ -260,6 +294,10 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
         (status,) = manager.statuses()
         assert status.state == "active", status.error
         assert status.config_schema["properties"]["api_token"]["secret"] is True
+        assert (
+            status.config_schema["properties"]["read_local_conflicts"]["default"]
+            is False
+        )
         from module.plugin.secrets import mask_options
 
         assert (
@@ -286,8 +324,9 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
                     assert (await http.get("/api/v1/check/downloader")).json() is True
                     response = await http.get("/api/v1/downloader/torrents")
                     assert response.status_code == 200 and response.json() == []
-            if day == 2 and scenario == "conflict-page":
-                await conflicts(101)
+            if day == 2 and (scenario == "conflict-page" or local):
+                if not local:
+                    await conflicts(101)
                 async with client(
                     base_url="http://test", headers={"Authorization": f"Bearer {raw}"}
                 ) as http:
@@ -311,6 +350,36 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
             results = db.execute(
                 "SELECT status,reason FROM runs ORDER BY day"
             ).fetchall()
+            if local:
+                with closing(
+                    sqlite3.connect("file:data/data.db?mode=ro", uri=True)
+                ) as ab:
+                    assert ab.execute(
+                        "SELECT count(*) FROM rename_operation WHERE state='conflict'"
+                    ).fetchone() == (150,)
+                if scenario == "local-late":
+                    assert results[-1][0] == "failed" and "冲突" in results[-1][1]
+                    assert db.execute("SELECT state FROM archives").fetchone() == (
+                        "pending",
+                    )
+                    return
+                if scenario != "local-success":
+                    assert results == [("ok", None)] * 3
+                    reason = (
+                        "仍有关联任务"
+                        if "hash" in scenario
+                        else "下载器仍有关联或整理冲突"
+                    )
+                    assert (
+                        db.execute("SELECT reason FROM checks WHERE rid=3").fetchall()
+                        == [(reason,)] * 3
+                    )
+                    assert db.execute("SELECT count(*) FROM archives").fetchone() == (
+                        0,
+                    )
+                    async with Database() as ab:
+                        assert await ab.bangumi.search_id(3)
+                    return
             if scenario in {"conflict-page", "qb-503"}:
                 problem = "100" if scenario == "conflict-page" else "空列表"
                 assert results[-1][0] == "failed" and problem in results[-1][1]
@@ -336,6 +405,19 @@ async def test_installed_package_and_real_delete(isolated, monkeypatch, scenario
         check_restore_example(path)
         assert media.read_text() == "unchanged"
         remove_tasks.assert_not_awaited()
+        if scenario == "local-success":
+            # 停机后用手册生成的候选库替换隔离宿主的库，重新打开 WAL，验证新快照。
+            await isolated.dispose()
+            Path("data/data.db").rename("before-restore.db")
+            Path("candidate.db").rename("data/data.db")
+            options = code.Options(**conf.plugins.options[pid])
+            async with client(
+                base_url="http://test/api/v1/",
+                headers={"Authorization": f"Bearer {raw}"},
+            ) as http:
+                restored = await code.Snapshot.read(http, options)
+                assert set(restored.rules) == {3, 5} and len(restored.local[1]) == 150
+            return
         async with Database() as db:
             assert [r.id for r in await db.bangumi.search_all()] == [5]
             assert [r.bangumi_id for r in await db.torrent.search_all()] == [5]

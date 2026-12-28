@@ -10,7 +10,7 @@ export PYTHONPATH="$root:${PYTHONPATH:-}"
 cd "$work"
 mkdir ab-rule-cleanup
 # SDK 会打入源目录下的大多数文件，只交付明确列出的插件源码。
-cp "$root"/ab-rule-cleanup/{plugin.toml,cleanup.py,evidence.py,ledger.py} ab-rule-cleanup/
+cp "$root"/ab-rule-cleanup/{plugin.toml,cleanup.py,conflicts.py,evidence.py,ledger.py} ab-rule-cleanup/
 ab-plugin validate ab-rule-cleanup
 ab-plugin pack ab-rule-cleanup
 python -m pytest -q -p no:cacheprovider --asyncio-mode=auto "$root/tests"

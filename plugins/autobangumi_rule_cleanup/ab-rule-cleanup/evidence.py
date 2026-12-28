@@ -1,14 +1,16 @@
-"""只认 4.0.2 REST 实际给出的证据。所有对外原因都是固定文案。"""
+"""校验 4.0.2 REST 证据，满页时可显式启用本机只读补全。"""
 
 import base64
 import json
 import posixpath
 import re
 import unicodedata
-from datetime import datetime
+from datetime import UTC, datetime
 from urllib.parse import parse_qs, urlsplit
 
 import httpx2
+
+from .conflicts import local_snapshot
 
 
 class Stop(Exception):
@@ -161,7 +163,7 @@ class Snapshot:
     """同一轮共享下载器、规则、RSS 列表。删除前另取新快照。"""
 
     @classmethod
-    async def read(cls, client, trust_empty):
+    async def read(cls, client, config, previous=None):
         status = await request(client, "status")
         if status.get("version") != "4.0.2" or status.get("status") is not True:
             raise Stop("仅支持运行中的 AB 4.0.2")
@@ -179,17 +181,29 @@ class Snapshot:
         tasks = await request(client, "downloader/torrents")
         # 4.0.2 会将 qB 的 503 + {} 转成 200 + []，登录探测仍能成功。
         # 所有快照共用此门槛，包括删除后的复查；空列表不构成默认的无活动证据。
-        if tasks == [] and not trust_empty:
+        if tasks == [] and not config.trust_empty_downloads:
             raise Stop("下载器返回全局空列表，无法排除接口故障")
-        return cls(
-            default,
-            rules,
-            feeds,
-            tasks,
-            by_id(await request(client, "downloader/rename-conflicts")),
-        )
+        # list_conflicts(limit=100) 没有 total 或下一页。仅在满页且明确授权时读宿主库。
+        start = datetime.now(UTC)
+        page = await request(client, "downloader/rename-conflicts")
+        end = datetime.now(UTC)
+        conflicts = by_id(page)
+        local = None
+        if len(conflicts) >= 100:
+            if len(conflicts) != 100 or not config.read_local_conflicts:
+                raise Stop("整理冲突列表达到 100 条上限，无法排除遗漏")
+            local = local_snapshot(rules, page, config.api_token, start, end)
+            conflicts = by_id(local[1])
+        if previous is not None and previous.local != local:
+            raise Stop("复核时本机整理冲突或库文件变化")
+        return cls(default, rules, feeds, tasks, conflicts, local)
 
-    def __init__(self, instance, rules, feeds, tasks, conflicts):
+    def recheck_local(self):
+        if self.local is not None and self.local != local_snapshot(self.rules):
+            raise Stop("扫描期间本机整理冲突或库文件变化")
+
+    def __init__(self, instance, rules, feeds, tasks, conflicts, local):
+        self.local = local
         self.instance, self.rules, self.feeds = instance, rules, feeds
         self.names = {i: titles(rule) for i, rule in rules.items()}
         self.paths = {i: folder(rule.get("save_path")) for i, rule in rules.items()}
@@ -222,10 +236,6 @@ class Snapshot:
             )
         # 复核任务是否保留只看下载器。整理冲突中的同一 hash 不能证明任务还在。
         self.downloads = self.task_hashes.copy()
-        # list_conflicts(limit=100) 只返回最新一页，无 total，也没有翻页参数。
-        # 满页时不能排除更早的冲突恰好指向候选，整轮停止。
-        if len(conflicts) >= 100:
-            raise Stop("整理冲突列表达到 100 条上限，无法排除遗漏")
         for conflict in conflicts.values():
             path = folder(conflict.get("save_path"))
             if (

@@ -2,11 +2,13 @@
 
 import asyncio
 import base64
+import hashlib
 import importlib
 import json
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -175,6 +177,9 @@ async def ab(tmp_path):
         {"port": 65536},
         {"delete_enabled": "true"},
         {"trust_empty_downloads": "true"},
+        {"read_local_conflicts": "true"},
+        {"read_local_conflicts": 1},
+        {"database_path": "other.db"},
         {"delete_enabled": 1},
         {"protected_ids": ["1,2"]},
         {"protected_ids": ["01"]},
@@ -189,7 +194,7 @@ def test_strict_options(bad):
 
 async def test_calendar_and_cold_start(ab):
     assert ab.obj.config.at == "04:00" and ab.obj.config.days == 180
-    assert not ab.obj.config.delete_enabled
+    assert not ab.obj.config.delete_enabled and not ab.obj.config.read_local_conflicts
     await ab.tick(0, minutes=-1)
     assert not ab.calls
     for day in range(181):
@@ -762,6 +767,222 @@ async def test_conflict_cannot_mask_disappearing_task(ab):
     ab.inject = inject
     await ab.tick(2)
     assert len(ab.deletes) == 1 and ab.obj.ledger.unresolved()
+
+
+@pytest.fixture
+def full_page(ab, tmp_path, monkeypatch):
+    # 真实 WAL，保持宿主写连接打开。所有测试只在 pytest 临时目录创建这一份宿主库。
+    monkeypatch.chdir(tmp_path)
+    Path("data").mkdir()
+    ab.obj.config.read_local_conflicts = True
+    with closing(sqlite3.connect("data/data.db")) as db:
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE api_token(token_hash,scope,last_used_at,revoked_at);
+            CREATE TABLE bangumi(id INTEGER PRIMARY KEY, save_path);
+            CREATE TABLE rename_operation(
+                id INTEGER PRIMARY KEY, state, kind, downloader_type, bangumi_id,
+                save_path, new_task_id, old_task_id, updated_at
+            );
+        """)
+        db.execute(
+            "INSERT INTO api_token VALUES(?,'api',NULL,NULL)",
+            (hashlib.sha256(b"dummy").hexdigest(),),
+        )
+        db.execute("INSERT INTO bangumi VALUES(1,?)", (rule(1)["save_path"],))
+        for i in range(150, 0, -1):
+            stamp = (start + timedelta(seconds=i)).replace(tzinfo=None)
+            row = {
+                "id": i,
+                "state": "conflict",
+                "kind": "conflict",
+                "downloader_type": "qbittorrent:abcdef012345",
+                "bangumi_id": 71,
+                "save_path": "/unrelated",
+                "new_task_id": f"{i + 500:040x}",
+                "old_task_id": None,
+                "updated_at": stamp.isoformat(" ", timespec="microseconds"),
+            }
+            db.execute(
+                "INSERT INTO rename_operation VALUES(?,?,?,?,?,?,?,?,?)",
+                tuple(row.values()),
+            )
+            if i > 50:
+                ab.conflicts.append(dict(row, updated_at=stamp.isoformat() + "Z"))
+        db.commit()
+
+        def host(path):
+            if path == "downloader/rename-conflicts":
+                stamp = datetime.now(UTC).replace(tzinfo=None)
+                db.execute(
+                    "UPDATE api_token SET last_used_at=?",
+                    (stamp.isoformat(" ", timespec="microseconds"),),
+                )
+                db.commit()
+            if path.startswith("bangumi/delete"):
+                db.execute("DELETE FROM bangumi WHERE id=1")
+                db.commit()
+
+        ab.inject = host
+        yield db
+
+
+@pytest.mark.parametrize("size", [99, 100, 101])
+async def test_local_only_for_opted_in_exactly_full_page(ab, full_page, size):
+    if size == 99:
+        ab.conflicts.pop()
+    if size == 100:
+        ab.obj.config.read_local_conflicts = False
+    if size == 101:
+        ab.conflicts.append(dict(ab.conflicts[0], id=50))
+    evidence = importlib.import_module("ab-rule-cleanup.evidence")
+    with patch.object(evidence, "local_snapshot") as read:
+        await ab.tick(0)
+        read.assert_not_called()
+    assert ab.query("SELECT status FROM runs") == (("ok" if size == 99 else "failed"),)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "symlink",
+        "no-wal",
+        "stale-copy",
+        "wrong-rule",
+        "wrong-scope",
+        "short",
+        "page-order",
+        "page-id",
+        "page-old",
+        "page-dir",
+        "page-time",
+        "page-type",
+        "hidden-time",
+        "hidden-tie",
+        "hidden-kind",
+        "hidden-type",
+        "hidden-path",
+        "hidden-new",
+        "hidden-old",
+        "hidden-owner",
+        "read-error",
+    ],
+)
+async def test_unverified_full_page_stops_before_delete(ab, full_page, case):
+    db = full_page
+    await ab.warm()
+    match case:
+        case "missing" | "symlink":
+            file = Path("data/data.db")
+            file.rename("copy.db")
+            if case == "symlink":
+                file.symlink_to("../copy.db")
+        case "no-wal":
+            db.close()
+        case "stale-copy":
+            # 首页、规则和令牌相同，但 API 的鉴权使用记录没有更新到这份旧库。
+            ab.inject = lambda path: None
+        case "wrong-rule":
+            db.execute("UPDATE bangumi SET save_path='/private-other'")
+        case "wrong-scope":
+            db.execute("UPDATE api_token SET scope='mcp'")
+        case "short":
+            db.execute("DELETE FROM rename_operation WHERE id<=51")
+        case "page-order":
+            ab.conflicts.reverse()
+        case "page-id":
+            ab.conflicts[-1]["id"] = 999
+        case "page-old":
+            del ab.conflicts[1]["old_task_id"]
+        case "page-dir":
+            ab.conflicts[49]["save_path"] = "/private-other"
+        case "page-time":
+            ab.conflicts[0]["updated_at"] = "2025-01-01T00:00:00Z"
+        case "page-type":
+            ab.conflicts[2]["bangumi_id"] = 71.0
+        case "hidden-time":
+            db.execute("UPDATE rename_operation SET updated_at='0' WHERE id=1")
+        case "hidden-tie":
+            db.execute(
+                "UPDATE rename_operation SET updated_at=(SELECT updated_at FROM rename_operation WHERE id=51) WHERE id=50"
+            )
+        case "hidden-kind":
+            db.execute("UPDATE rename_operation SET kind='bad' WHERE id=1")
+        case "hidden-type":
+            db.execute("UPDATE rename_operation SET downloader_type='bad' WHERE id=1")
+        case "hidden-path":
+            db.execute(
+                "UPDATE rename_operation SET save_path='/private-other/../x' WHERE id=1"
+            )
+        case "hidden-new":
+            db.execute("UPDATE rename_operation SET new_task_id=NULL WHERE id=1")
+        case "hidden-old":
+            db.execute("UPDATE rename_operation SET old_task_id='?' WHERE id=1")
+        case "hidden-owner":
+            db.execute("UPDATE rename_operation SET bangumi_id=0 WHERE id=1")
+        case "read-error":
+            db.execute("DROP TABLE rename_operation")
+    if case == "no-wal":
+        ab.inject = lambda path: None
+    else:
+        db.commit()
+    await ab.tick(2)
+    status, why = ab.query("SELECT status,reason FROM runs ORDER BY day DESC")
+    assert status == "failed" and not ab.deletes and not ab.obj.ledger.unresolved()
+    assert "private-other" not in why and "dummy" not in why
+    if case == "missing":
+        assert not file.exists()
+
+
+@pytest.mark.parametrize(
+    "phase", ["in-read", "simulate", "recheck", "last", "after", "stable"]
+)
+async def test_local_conflicts_consistency_and_readonly(ab, full_page, phase):
+    await ab.warm()
+    if phase == "simulate":
+        ab.obj.config.delete_enabled = False
+    host = ab.inject
+    module = importlib.import_module("ab-rule-cleanup.conflicts")
+    read = module.read_rows
+    calls = 0
+
+    def change():
+        # 首页完全不变。只改第 150 条，仍必须使本轮失效。
+        full_page.execute("UPDATE rename_operation SET bangumi_id=72 WHERE id=1")
+        full_page.commit()
+
+    def inject(path):
+        nonlocal calls
+        host(path)
+        if path == "downloader/rename-conflicts":
+            calls += 1
+            if (phase, calls) in {("recheck", 2), ("after", 3)}:
+                change()
+        if (phase, path) in {
+            ("simulate", "bangumi/1/torrents"),
+            ("last", "bangumi/get/1"),
+        }:
+            change()
+
+    def checked(db, page):
+        assert db.in_transaction and db.execute("PRAGMA query_only").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            db.execute("UPDATE rename_operation SET state='done' WHERE 0")
+        if phase == "in-read":
+            change()
+        return read(db, page)
+
+    ab.inject = inject
+    with patch.object(module, "read_rows", checked):
+        await ab.tick(2)
+    status, why = ab.query("SELECT status,reason FROM runs ORDER BY day DESC")
+    if phase == "stable":
+        assert status == "deleted" and calls == 3 and not ab.obj.ledger.unresolved()
+    else:
+        assert status == "failed" and "变化" in why
+        assert bool(ab.obj.ledger.unresolved()) == (phase == "after")
+    assert len(ab.deletes) == int(phase in {"after", "stable"})
 
 
 async def test_rss_can_refresh_during_snapshot(ab):

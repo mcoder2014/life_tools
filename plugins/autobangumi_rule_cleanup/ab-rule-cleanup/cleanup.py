@@ -10,6 +10,7 @@ from ab_sdk import Plugin, Verdict, hook, points, provider, secret_field
 from ab_sdk.tasks import ScheduledTask
 from pydantic import BaseModel, ConfigDict, Field
 
+from .conflicts import Unverified
 from .evidence import Protect, Snapshot, Stop, history, positive, replay_keys, request
 from .ledger import Ledger, digest, encode
 
@@ -28,6 +29,11 @@ class Options(BaseModel):
     days: int = Field(180, ge=1, le=3650, title="连续未见新接收任务的天数（严格超过）")
     protected_ids: list[Annotated[str, Field(pattern=r"^[1-9][0-9]*$")]] = Field(
         default=[], title="白名单", description="逐个输入规则数字 ID，按回车确认。"
+    )
+    read_local_conflicts: bool = Field(
+        False,
+        title="满页时只读核对本机整理冲突",
+        description="仅适用 4.0.2 单实例。接口满 100 条时只读核对 data/data.db，不能核实时停扫。",
     )
     trust_empty_downloads: bool = Field(
         False,
@@ -119,7 +125,7 @@ class RuleCleanup(Plugin[Options]):
             ):
                 await self.scan(client, now)
             return
-        except Stop as e:
+        except (Stop, Unverified) as e:
             why = str(e)
         except TimeoutError:
             why = "扫描超时"
@@ -135,7 +141,7 @@ class RuleCleanup(Plugin[Options]):
         day = now.date().isoformat()
         timestamp = int(now.timestamp())
         previous = self.ledger.previous(now)
-        snapshot = await Snapshot.read(client, self.config.trust_empty_downloads)
+        snapshot = await Snapshot.read(client, self.config)
         # 在获取快照之后判断源的新鲜度，允许读取期间完成的正常 RSS 刷新。
         observed_at = local_now()
         checks, candidates = [], []
@@ -160,6 +166,8 @@ class RuleCleanup(Plugin[Options]):
             else:
                 reason = "观察中"
             checks.append((day, rid, signature, since, reason))
+        # 逐条查询可能耗时，模拟运行也不能以已变化的本地冲突作为观察证据。
+        snapshot.recheck_local()
         self.ledger.record(checks)
         self.ctx.log.info(
             "清理检查 %d 条，候选 %d 条，真删除=%s",
@@ -179,7 +187,7 @@ class RuleCleanup(Plugin[Options]):
         if self.ledger.load_archives() != (self.blocked, False):
             raise Stop("历史档案变化")
         try:
-            latest = await Snapshot.read(client, self.config.trust_empty_downloads)
+            latest = await Snapshot.read(client, self.config, previous=snapshot)
             if rid not in latest.rules:
                 raise Stop("复查时规则已消失")
             rule = latest.rules[rid]
@@ -191,6 +199,7 @@ class RuleCleanup(Plugin[Options]):
         # 列表读取后还有下载器、冲突、种子等请求。再读单条规则，检测期间编辑或 ID 复用。
         if await request(client, f"bangumi/get/{rid}") != rule:
             raise Stop(f"临删前规则变化 {rid}")
+        latest.recheck_local()
         generation = self.ledger.generation(rid)
         if signature != digest(encode([evidence, generation])):
             raise Stop(f"复查时证据变化 {rid}")
@@ -208,7 +217,7 @@ class RuleCleanup(Plugin[Options]):
             raise Stop("删除响应异常")
         if await history(client, rid):
             raise Stop("删除后种子记录仍在")
-        after = await Snapshot.read(client, self.config.trust_empty_downloads)
+        after = await Snapshot.read(client, self.config, previous=latest)
         if rid in after.rules or not (
             latest.rules.keys() - {rid} <= after.rules.keys()
         ):
