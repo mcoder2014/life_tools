@@ -16,9 +16,11 @@
 
 以下示例使用 Bash、Git、GNU coreutils、tar、带 SQLite 和 SSL 的 `/usr/bin/python3`（3.9 以上）。后台模式另需 systemd 用户服务。在已检出待部署提交的仓库根目录运行。使用专用普通用户，不需要给监听器 Docker 套接字、SSH 私钥、媒体目录或 Emby 令牌。只安装源码和文档，不需要 pip。
 
-初次获取源码时，在有仓库读取权限的操作端运行 `git clone https://github.com/mcoder2014/life_tools.git`，然后 `cd life_tools`。试用尚未合并的 PR #24 时，在新克隆中执行 `git fetch origin refs/pull/24/head && git switch --detach FETCH_HEAD`。核对 `git log -1 --oneline` 和已审核的提交一致。也可以将已审核的源码包交给运行用户，避免在运行账户配置 GitHub 凭据。
+初次获取源码时，在有仓库读取权限的操作端运行 `git clone https://github.com/mcoder2014/life_tools.git`，然后 `cd life_tools`。试用尚未合并的 PR #24 时，在新克隆中执行 `git fetch origin refs/pull/24/head && git switch --detach FETCH_HEAD`。核对 `git log -1 --oneline` 和已审核的提交一致。
 
-在仓库根目录设置以下变量，记下 `rev` 以便回滚。打开新终端时，回到仓库重复设置，再用 `cd "$app/current"` 进入已安装版本。检查既有批次还需恢复 `batch` 和 `record` 变量。
+**离线安装可选。** 在操作端的仓库根目录运行 `git archive --format=tar --output=ab-review.tar HEAD cli/ab_review docs/cli/ab_review.md docs/cli/ab_review_deploy.md`，用 `sha256sum ab-review.tar` 记录摘要。把此未压缩包安全传到运行用户的主目录，核对摘要后先设置 `AB_REVIEW_TAR="$HOME/ab-review.tar"`。运行主机仍需 Git 命令来读取包内的提交号，无需仓库工作区或 GitHub 凭据。只接受来自已审核提交的可信包。
+
+下面的命令在仓库根目录执行。离线安装可在任意目录执行。记下 `rev` 以便回滚。打开新终端时，恢复安装方式和变量，再用 `cd "$app/current"` 进入已安装版本。检查既有批次还需恢复 `batch` 和 `record` 变量。
 
 ```bash
 umask 077
@@ -26,7 +28,12 @@ app="$HOME/.local/share/life_tools/ab_review"
 work="$HOME/.local/state/life_tools/ab_review/runtime"
 keyfile="$HOME/.config/life_tools/ab_review.env"
 unit="$HOME/.config/systemd/user/ab-review.service"
-rev="$(git rev-parse --verify HEAD)"
+archive="${AB_REVIEW_TAR:-}"
+if [[ -n "$archive" ]]; then
+  rev="$(git get-tar-commit-id < "$archive")"
+else
+  rev="$(git rev-parse --verify HEAD)"
+fi
 printf 'release %s\n' "$rev"
 ```
 
@@ -35,11 +42,16 @@ printf 'release %s\n' "$rev"
 ```bash
 (
   set -euo pipefail
+  test -n "$rev"
   /usr/bin/python3 -B -c 'import sqlite3, ssl, sys; assert sys.version_info >= (3, 9)'
   mkdir -p "$app/releases" "$work"/{batches,inbox,outbox,hold} "$(dirname "$keyfile")"
   mkdir "$app/releases/$rev"
-  git archive "$rev" cli/ab_review docs/cli/ab_review.md docs/cli/ab_review_deploy.md |
-    tar -xf - -C "$app/releases/$rev"
+  if [[ -n "$archive" ]]; then
+    tar -xf "$archive" -C "$app/releases/$rev"
+  else
+    git archive "$rev" cli/ab_review docs/cli/ab_review.md docs/cli/ab_review_deploy.md |
+      tar -xf - -C "$app/releases/$rev"
+  fi
   cd "$app/releases/$rev"
   /usr/bin/python3 -E -s -B -m unittest discover -s cli/ab_review/tests -q
   for file in pages bindings; do
@@ -114,13 +126,17 @@ timeout --kill-after=10s 150s /usr/bin/python3 -E -s -B -m cli.ab_review \
   "$batch/snapshot.json" --state "$work/reviews.sqlite" --level balanced --workers 1 --live
 ```
 
-命令退出后独立核对。以下可重复执行，不调用模型。若有独立集号标注，给 `report` 增加 `--episodes "$batch/episodes.json"`。
+命令退出后独立核对。以下可重复执行，不调用模型。将本批的人工原始集号对照保存为 `$batch/episodes.json`，下列报告和隔离重试会自动使用。若没有该文件，两者都不做人工集号对照。
 
 ```bash
 report_dir="$(mktemp -d "$batch/report.XXXXXXXX")"
+labels=()
+if [[ -f "$batch/episodes.json" ]]; then
+  labels=(--episodes "$batch/episodes.json")
+fi
 /usr/bin/python3 -E -s -B -m cli.ab_review.report "$batch/snapshot.json" \
   --state "$work/reviews.sqlite" --level balanced --pages "$work/pages.json" \
-  --bindings "$work/bindings.json" --details "$report_dir/details.json"
+  --bindings "$work/bindings.json" "${labels[@]}" --details "$report_dir/details.json"
 ```
 
 验收先看 `counts.sample`、`counts.completed` 和 `outcomes`，再核实明细中的 `reason`。出现 `pending` 时报告退出码为 2，其他复核原因也可能返回 0。`done` 只表示处理结束。不要凭进程退出码、`selected` 或 `identity_match` 直接决定投递。
@@ -259,9 +275,13 @@ with Path(sys.argv[3]).open("x", encoding="utf8") as out:
 PY
   timeout --kill-after=10s 150s /usr/bin/python3 -E -s -B -m cli.ab_review \
     "$retry_dir/one.json" --state "$retry_dir/retry.sqlite" --level balanced --live
+  labels=()
+  if [[ -f "$batch/episodes.json" ]]; then
+    labels=(--episodes "$batch/episodes.json")
+  fi
   /usr/bin/python3 -E -s -B -m cli.ab_review.report "$retry_dir/one.json" \
     --state "$retry_dir/retry.sqlite" --pages "$work/pages.json" \
-    --bindings "$work/bindings.json" --details "$retry_dir/result.json"
+    --bindings "$work/bindings.json" "${labels[@]}" --details "$retry_dir/result.json"
 )
 ```
 
@@ -274,15 +294,19 @@ PY
 3. 确认后切换版本，检查服务日志和一条已知记录。服务单元若有改动，同步更新并执行 `systemd-analyze --user verify "$unit"` 和 `systemctl --user daemon-reload`。
 
 ```bash
-systemctl --user stop ab-review.service
-backup="$(mktemp -d "$app/backup.XXXXXXXX")"
-readlink -f "$app/current" > "$backup/release"
-cp -a "$work" "$backup/runtime"
-cp -p "$unit" "$backup/ab-review.service"
-printf 'backup %s\n' "$backup"
+backup="$(mktemp -d "$app/backup.XXXXXXXX")" && (
+  set -euo pipefail
+  if [[ -f "$unit" ]]; then
+    systemctl --user stop ab-review.service
+    cp -p "$unit" "$backup/ab-review.service"
+  fi
+  readlink -e "$app/current" > "$backup/release"
+  cp -a "$work" "$backup/runtime"
+  printf 'backup %s\n' "$backup"
+)
 ```
 
-在第 1 节已成功安装新版本、`rev` 指向新提交后再执行切换。回退时把第一行替换成 `target="$(cat "$backup/release")"`，服务需先停止。
+只有看到最后的 `backup` 路径并确认备份完整后才能继续。备份失败时保留原目录，修复故障后重新备份。没有安装用户单元时跳过所有服务管理步骤。按第 1 节安装新版本、确认 `rev` 指向新提交后再执行切换。回退时把第一行替换成 `target="$(cat "$backup/release")"`，服务需先停止。
 
 ```bash
 target="$app/releases/$rev"
